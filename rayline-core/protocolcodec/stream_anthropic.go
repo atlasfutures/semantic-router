@@ -453,6 +453,9 @@ func (decoder *anthropicStreamDecoder) observeAnthropicStop(delta *anthropicDelt
 		decoder.stopDetails = details
 	}
 	stop := decodeAnthropicStop(*delta.StopReason)
+	if anthropicStopWithoutSequence(stop, delta.StopSequence) {
+		stop = llmprotocol.StopEndTurn
+	}
 	if decoder.stop != "" && decoder.stop != stop {
 		return invalidProviderResponse("stream_stop_reason_mismatch", "Anthropic stream changed its terminal reason")
 	}

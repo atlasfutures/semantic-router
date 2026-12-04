@@ -125,7 +125,9 @@ func decodeAnthropicResponseResource(wire anthropicResponseWire, policy llmproto
 	if wire.StopReason != nil && response.Error == nil {
 		response.SourceStopReason = *wire.StopReason
 		response.StopReason = decodeAnthropicStop(*wire.StopReason)
-		if response.StopReason == llmprotocol.StopSequence && wire.StopSequence != nil {
+		if anthropicStopWithoutSequence(response.StopReason, wire.StopSequence) {
+			response.StopReason = llmprotocol.StopEndTurn
+		} else if response.StopReason == llmprotocol.StopSequence {
 			response.MatchedStopSequence = *wire.StopSequence
 		}
 		// Kept as Router telemetry, and still reported as omitted: no
@@ -365,6 +367,17 @@ func newAnthropicUsageWire() *anthropicUsageWire {
 func usageUnavailable(usage llmprotocol.Usage) bool {
 	return usage.State == llmprotocol.UsageUnavailable ||
 		usage.InputTotal.Value == nil && usage.OutputTotal.Value == nil
+}
+
+// anthropicStopWithoutSequence reports a stop_sequence reason that names no
+// matched sequence. Anthropic always names it, but a Messages-compatible
+// upstream has been seen to send stop_reason "stop_sequence" with a null
+// stop_sequence after a complete reply. Failing the turn
+// turned a usable reply into a retry loop on the same arm, so the reply is
+// read as a plain end_turn stop instead; SourceStopReason keeps the upstream's
+// own string for telemetry.
+func anthropicStopWithoutSequence(stop llmprotocol.StopReason, sequence *string) bool {
+	return stop == llmprotocol.StopSequence && (sequence == nil || *sequence == "")
 }
 
 func decodeAnthropicStop(reason string) llmprotocol.StopReason {
