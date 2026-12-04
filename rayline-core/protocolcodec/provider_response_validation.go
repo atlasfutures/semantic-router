@@ -250,10 +250,9 @@ func validateAnthropicResponseStop(wire anthropicResponseWire) error {
 	if wire.StopReason != nil && !validAnthropicStopReason(*wire.StopReason) {
 		return invalidProviderResponse("invalid_anthropic_stop_reason", "Anthropic stop reason is not recognized")
 	}
-	if wire.StopReason != nil && *wire.StopReason == "stop_sequence" &&
-		(wire.StopSequence == nil || *wire.StopSequence == "") {
-		return invalidProviderResponse("anthropic_stop_sequence_required", "Anthropic stop_sequence reason requires the matched sequence")
-	}
+	// A stop_sequence reason with no matched sequence is accepted: some
+	// Messages-compatible upstreams send one after a complete reply, and the
+	// decoder reads it as an end_turn stop (anthropicStopWithoutSequence).
 	if wire.StopSequence != nil && (wire.StopReason == nil || *wire.StopReason != "stop_sequence") {
 		return invalidProviderResponse("anthropic_stop_sequence_reason", "Anthropic stop_sequence value requires stop_sequence reason")
 	}

@@ -186,10 +186,8 @@ func validateAnthropicMessageDeltaStop(wire anthropicEventWire) error {
 	if wire.Delta.StopReason != nil && !validAnthropicStopReason(*wire.Delta.StopReason) {
 		return invalidProviderResponse("invalid_anthropic_stop_reason", "Anthropic stop reason is not recognized")
 	}
-	if wire.Delta.StopReason != nil && *wire.Delta.StopReason == "stop_sequence" &&
-		(wire.Delta.StopSequence == nil || strings.TrimSpace(*wire.Delta.StopSequence) == "") {
-		return invalidProviderResponse("anthropic_stop_sequence_required", "Anthropic stop_sequence reason requires the matched sequence")
-	}
+	// A stop_sequence reason with no matched sequence decodes as end_turn
+	// (anthropicStopWithoutSequence); see validateAnthropicResponseStop.
 	if wire.Delta.StopSequence != nil &&
 		(wire.Delta.StopReason == nil || *wire.Delta.StopReason != "stop_sequence") {
 		return invalidProviderResponse("anthropic_stop_sequence_reason", "Anthropic stop_sequence value requires stop_sequence reason")
