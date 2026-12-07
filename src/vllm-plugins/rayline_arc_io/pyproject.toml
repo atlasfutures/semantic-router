@@ -21,7 +21,7 @@ rayline_arc_io = "rayline_arc_io:register_io_processor"
 test = [
     "httpx>=0.28,<1",
     "numpy>=2,<3",
-    "pytest>=8.3,<9",
+    "pytest>=9.0.3,<10",
     "ruff>=0.9,<1",
     "torch>=2.6,<3",
 ]
@@ -40,10 +40,11 @@ target-version = "py310"
 known-third-party = ["rayline_arc_io"]
 
 [tool.uv]
-# filelock GHSA-v4x8-3wr5-3wq8 affects >=3.20.4,<=4.2.0. The fix (4.2.1) needs
-# Python 3.11+, so Python 3.10 stays on 3.20.3, below the affected range. Both are exact
-# so the lock takes the first patched release, not the newest.
-constraint-dependencies = [
-    "filelock==4.2.1; python_version >= '3.11'",
-    "filelock==3.20.3; python_version < '3.11'",
-]
+# Every filelock release that still supports Python 3.10 is affected by
+# GHSA-69hj-f68j-2879, GHSA-8mx5-7m5m-r77g or GHSA-386w-3w6q-9c53, and the fixes need
+# Python 3.11+. The lock therefore resolves for Python 3.11+ only (Python 3.10 is EOL);
+# requires-python and the published metadata are unchanged. filelock is exact so the
+# lock takes 4.3.0, the first release that also fixes GHSA-jcf5-mpj4-xfg8,
+# GHSA-gvhc-qmqx-22pq and GHSA-69rv-9gxw-r2jh, not the newest.
+environments = ["python_full_version >= '3.11'"]
+constraint-dependencies = ["filelock==4.3.0"]
