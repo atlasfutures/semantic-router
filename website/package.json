@@ -67,6 +67,7 @@
     "typescript": "^5.9.3"
   },
   "overrides": {
+    "katex": "^0.18.2",
     "qs": "^6.16.0",
     "serialize-javascript": "^7.1.1",
     "sockjs": {
