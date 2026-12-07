@@ -574,7 +574,7 @@ def test_vllm_sr_rocm_dockerfile_uses_fully_qualified_base_images() -> None:
     content = VLLM_SR_ROCM_DOCKERFILE.read_text(encoding="utf-8")
 
     assert "ARG RUST_RUNTIME_COMPAT_IMAGE=rustlang/rust:nightly-bullseye" in content
-    assert "ARG ONNX_RUST_RUNTIME_COMPAT_IMAGE=library/rust:1.90-bullseye" in content
+    assert "ARG ONNX_RUST_RUNTIME_COMPAT_IMAGE=library/rust:1.94-bullseye" in content
     assert "ARG GO_RUNTIME_COMPAT_IMAGE=library/golang:1.25-bookworm" in content
     assert (
         "FROM --platform=$BUILDPLATFORM ${IMAGE_REGISTRY}${RUST_RUNTIME_COMPAT_IMAGE}"
