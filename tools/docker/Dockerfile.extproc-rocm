@@ -13,7 +13,7 @@
 # ============================================================================
 # Stage 1: Build candle-binding Rust library (x86_64, CPU-only)
 # ============================================================================
-FROM rust:1.90 AS candle-builder
+FROM rust:1.94 AS candle-builder
 
 RUN apt-get update && apt-get install -y \
     build-essential pkg-config lld clang libssl-dev \
@@ -45,7 +45,7 @@ RUN cd candle-binding && \
 # Uses rocm-dynamic feature (dlopen at runtime, no link-time ORT dependency).
 # ort 2.0.0-rc.10 targets ORT 1.22, matching onnxruntime-rocm on PyPI.
 # ============================================================================
-FROM rust:1.90 AS onnx-rocm-builder
+FROM rust:1.94 AS onnx-rocm-builder
 
 RUN apt-get update && apt-get install -y \
     build-essential pkg-config lld clang libssl-dev \
@@ -78,7 +78,7 @@ RUN cd onnx-binding && \
 # ============================================================================
 # Stage 3: Build ml-binding Rust library
 # ============================================================================
-FROM rust:1.90 AS ml-builder
+FROM rust:1.94 AS ml-builder
 
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 
@@ -98,7 +98,7 @@ RUN cd ml-binding && \
 # ============================================================================
 # Stage 4: Build nlp-binding Rust library
 # ============================================================================
-FROM rust:1.90 AS nlp-builder
+FROM rust:1.94 AS nlp-builder
 
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 
