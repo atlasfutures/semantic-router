@@ -7,7 +7,7 @@
 # Stage 1: Build candle-binding Rust library (cross-compiled)
 # ============================================================================
 ARG BUILDPLATFORM
-FROM --platform=$BUILDPLATFORM rust:1.90 AS rust-cross-builder
+FROM --platform=$BUILDPLATFORM rust:1.94 AS rust-cross-builder
 
 # Install cross-compilation dependencies
 RUN dpkg --add-architecture arm64 && \
@@ -94,7 +94,7 @@ RUN echo "Building Rust library (CPU-only, no CUDA) for TARGETARCH=$TARGETARCH..
 # ONNX Runtime with download-binaries is enabled on amd64.
 # ============================================================================
 ARG BUILDPLATFORM
-FROM --platform=$BUILDPLATFORM rust:1.90 AS onnx-cross-builder
+FROM --platform=$BUILDPLATFORM rust:1.94 AS onnx-cross-builder
 
 RUN dpkg --add-architecture arm64 && \
     apt-get update && apt-get install -y \
@@ -173,7 +173,7 @@ RUN echo "Preparing ONNX binding for TARGETARCH=$TARGETARCH..." && \
 # Stage 3: Build ml-binding Rust library (Linfa ML algorithms, cross-compiled)
 # ============================================================================
 ARG BUILDPLATFORM
-FROM --platform=$BUILDPLATFORM rust:1.90 AS ml-cross-builder
+FROM --platform=$BUILDPLATFORM rust:1.94 AS ml-cross-builder
 
 ARG TARGETARCH
 
@@ -224,7 +224,7 @@ RUN cd ml-binding && \
 # Stage 4: Build nlp-binding Rust library (BM25 + N-gram keyword classification, cross-compiled)
 # ============================================================================
 ARG BUILDPLATFORM
-FROM --platform=$BUILDPLATFORM rust:1.90 AS nlp-cross-builder
+FROM --platform=$BUILDPLATFORM rust:1.94 AS nlp-cross-builder
 
 ARG TARGETARCH
 

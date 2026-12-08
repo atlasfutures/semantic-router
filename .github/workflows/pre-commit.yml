@@ -113,7 +113,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.90
+          toolchain: 1.94
           components: rustfmt, clippy
 
       - name: Install system dependencies
