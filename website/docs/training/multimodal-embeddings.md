@@ -89,6 +89,13 @@ The production configuration uses 10 epochs, per-device batch 12, gradient
 accumulation 8, learning rate `1e-5`, BF16, loss scale 20, and a 50% hard-
 negative ratio.
 
+:::note
+The training code for the large model is not included in this repository. Run
+the commands below from a checkout of the upstream
+[vllm-project/semantic-router](https://github.com/vllm-project/semantic-router)
+repository.
+:::
+
 ```bash
 python -m pip install --requirement \
   src/training/model_embeddings/multimodal/large/requirements.txt
