@@ -88,6 +88,13 @@ with multiple mapped hazards, the first mapped source category supplies the
 single training label while all mapped hazards remain available for stricter
 evaluation.
 
+:::note
+The training code for these classifiers is not included in this repository.
+Run the commands on this page from a checkout of the upstream
+[vllm-project/semantic-router](https://github.com/vllm-project/semantic-router)
+repository.
+:::
+
 Prepare the data once before distributed training:
 
 ```bash

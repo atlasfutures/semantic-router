@@ -87,6 +87,13 @@ wants a latency saving.
 
 ## Run the checked configurations
 
+:::note
+The training code for this family is not included in this repository. Run the
+commands below from a checkout of the upstream
+[vllm-project/semantic-router](https://github.com/vllm-project/semantic-router)
+repository.
+:::
+
 Install the family dependencies and set local data and output paths:
 
 ```bash

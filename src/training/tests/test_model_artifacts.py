@@ -19,8 +19,8 @@ class ModelArtifactIndexTest(unittest.TestCase):
 
     def test_collection_counts_and_unique_artifacts(self) -> None:
         collections = self.manifest["collections"]
-        self.assertEqual(len(collections["mom-multilingual-embed"]), 5)
-        self.assertEqual(len(collections["mom-multilingual-class"]), 14)
+        self.assertEqual(len(collections["mom-multilingual-embed"]), 1)
+        self.assertEqual(len(collections["mom-multilingual-class"]), 12)
         artifacts = [
             item["artifact"]
             for collection in collections.values()
@@ -43,28 +43,6 @@ class ModelArtifactIndexTest(unittest.TestCase):
         self.assertNotIn('"upstream"', serialized)
         self.assertNotIn('"producer"', serialized)
         self.assertNotIn('"source_blob"', serialized)
-
-    def test_safety_binary_and_hazard_are_owned(self) -> None:
-        safety = {
-            item["artifact"]: item
-            for item in self.manifest["collections"]["mom-multilingual-class"]
-            if "safety" in item["artifact"]
-        }
-        self.assertEqual(
-            set(safety),
-            {
-                "llm-semantic-router/mmbert-safety-binary-merged",
-                "llm-semantic-router/mmbert-safety-binary-hazard",
-            },
-        )
-        self.assertEqual(
-            {item["task"] for item in safety.values()}, {"level1", "level2"}
-        )
-        self.assertEqual({item["artifact_type"] for item in safety.values()}, {"lora"})
-        self.assertEqual(
-            {item["artifact_base_model"] for item in safety.values()},
-            {"jhu-clsp/mmBERT-base"},
-        )
 
 
 if __name__ == "__main__":

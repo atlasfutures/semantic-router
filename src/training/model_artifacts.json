@@ -3,34 +3,10 @@
   "collections": {
     "mom-multilingual-embed": [
       {
-        "artifact": "llm-semantic-router/mmbert-embed-32k-2d-matryoshka",
-        "owner": "src/training/model_embeddings/mmbert_32k",
-        "entrypoint": "embedder.py",
-        "config": "configs/embedder.json"
-      },
-      {
         "artifact": "llm-semantic-router/multi-modal-embed-small",
         "owner": "src/training/model_embeddings/multimodal/small",
         "entrypoint": "train.py",
         "config": "configs/production.yaml"
-      },
-      {
-        "artifact": "llm-semantic-router/mmbert-rerank-32k-2d-matryoshka",
-        "owner": "src/training/model_embeddings/mmbert_32k",
-        "entrypoint": "reranker.py",
-        "config": "configs/reranker.json"
-      },
-      {
-        "artifact": "llm-semantic-router/multi-modal-embed-large",
-        "owner": "src/training/model_embeddings/multimodal/large",
-        "entrypoint": "train.py",
-        "config": "configs/production.yaml"
-      },
-      {
-        "artifact": "llm-semantic-router/mmbert-32k-yarn",
-        "owner": "src/training/model_embeddings/mmbert_32k",
-        "entrypoint": "foundation.py",
-        "config": "configs/foundation.json"
       }
     ],
     "mom-multilingual-class": [
@@ -105,24 +81,6 @@
         "owner": "src/training/model_classifier/modality_routing_classifier",
         "entrypoint": "modality_routing_bert_finetuning_lora.py",
         "artifact_type": "merged"
-      },
-      {
-        "artifact": "llm-semantic-router/mmbert-safety-binary-merged",
-        "owner": "src/training/model_classifier/safety_classifier",
-        "entrypoint": "train.py",
-        "config": "configs/training-v1.json",
-        "task": "level1",
-        "artifact_type": "lora",
-        "artifact_base_model": "jhu-clsp/mmBERT-base"
-      },
-      {
-        "artifact": "llm-semantic-router/mmbert-safety-binary-hazard",
-        "owner": "src/training/model_classifier/safety_classifier",
-        "entrypoint": "train.py",
-        "config": "configs/training-v1.json",
-        "task": "level2",
-        "artifact_type": "lora",
-        "artifact_base_model": "jhu-clsp/mmBERT-base"
       }
     ]
   }

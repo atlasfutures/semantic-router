@@ -4,7 +4,7 @@ This directory contains research and maintenance scripts for training the text
 classifiers used by semantic-router. Each task has its own dataset preparation,
 training, export, and verification path.
 
-The complete published artifact-to-entrypoint mapping lives in
+The mapping of published artifacts to their in-tree entrypoints lives in
 [`../model_artifacts.json`](../model_artifacts.json).
 
 ## Choose a Task
@@ -18,7 +18,6 @@ The complete published artifact-to-entrypoint mapping lives in
 | `hallucination_detection_classifier/` | token classifier | mark unsupported answer spans |
 | `modality_routing_classifier/` | three-class classifier LoRA | choose text, image, or mixed response |
 | `user_feedback_classifier/` | four-class classifier | classify satisfaction signals in follow-up text |
-| `safety_classifier/` | binary and legacy nine-class LoRA/merged models | hierarchical content-safety classification |
 
 These scripts download models or datasets when needed. Review the task README
 before running a full job; dataset licenses, compute needs, and output formats
