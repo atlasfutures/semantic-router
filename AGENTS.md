@@ -54,6 +54,13 @@ prescribe a work loop, or decide when the task is complete.
   `tools/agent/docs/architecture-risks.md`.
 - PR commits use `git commit -s`. Keep unrelated changes out of the branch.
 - Never publish credentials, private hostnames, or private fleet details.
+- Secrets in process env or startup config are a blocking review finding.
+  Never place a secret value in plain deployed environment variables (manifests,
+  Helm values, compose files, `docker -e`), VM or container startup metadata
+  (startup scripts, cloud-init/user-data), rendered templates, image layers, or
+  infrastructure code that renders secret data into any of these. Use a secret
+  reference (for example `secretKeyRef`) or fetch at runtime from a secret
+  manager. A secret-shaped placeholder counts too.
 
 ## Optional repository skills
 
