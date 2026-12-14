@@ -1,5 +1,11 @@
 # Rayline execution core
 
+> **Origins and credits.** Parts of this module, mainly `protocolcodec` and
+> `llmprotocol`, are derived from [vLLM Semantic Router](https://github.com/vllm-project/semantic-router)
+> (Apache License 2.0), starting from its unified inference protocol translation
+> (vllm-project/semantic-router#3076). We thank the vLLM Semantic Router authors.
+> Upstream-derived files carry a modification notice; see `NOTICE` and `LICENSE`.
+
 This Go module contains the shared VSR protocol, thinking-control, cache-evidence,
 and reasoning-provenance implementation. Cloud VSR imports these packages through
 its local module replacement. The standalone HTTP executor uses the same packages.
