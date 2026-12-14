@@ -1,0 +1,15 @@
+Rayline Core
+Copyright 2026 The Rayline Authors.
+
+This product includes software derived from vLLM Semantic Router
+(https://github.com/vllm-project/semantic-router),
+Copyright 2025-2026 vLLM Semantic Router, licensed under the
+Apache License, Version 2.0.
+
+Much of the protocol translation in protocolcodec/ and the neutral protocol
+model in llmprotocol/ began as upstream's unified inference protocol
+translation (vllm-project/semantic-router#3076, 2026-08-30) and has since been
+modified by the Rayline Authors. Files derived from upstream carry a notice
+saying so. Upstream-authored portions remain under the Apache License 2.0.
+
+The full license text is in LICENSE in this directory.

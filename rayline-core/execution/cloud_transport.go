@@ -1,3 +1,11 @@
+// Copyright 2025-2026 vLLM Semantic Router.
+// Modifications Copyright 2026 The Rayline Authors.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Derived from vLLM Semantic Router
+// (https://github.com/vllm-project/semantic-router) and modified by the
+// Rayline Authors. See rayline-core/NOTICE.
+
 package execution
 
 import (
