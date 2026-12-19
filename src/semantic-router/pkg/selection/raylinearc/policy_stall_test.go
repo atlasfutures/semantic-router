@@ -1,6 +1,7 @@
 package raylinearc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +24,7 @@ const (
 	stallSlowBody  // reads the body slowly, then answers
 	stallHold      // reads the body, then holds the answer for hold
 	stallFirstByte // reads the body, then never answers
+	stallGone      // answers Modal's 502 for a container that is gone
 )
 
 // stallModalServer is a sessioned Modal Server over HTTP/2 whose containers
@@ -118,6 +121,9 @@ func (fake *stallModalServer) serve(w http.ResponseWriter, r *http.Request) {
 		return false
 	}
 	switch behaviour {
+	case stallGone:
+		w.WriteHeader(http.StatusBadGateway)
+		return
 	case stallBody:
 		wait(time.Hour)
 		return
@@ -400,7 +406,10 @@ func TestPolicyStallFailsClosed(t *testing.T) {
 	if response != nil || !errors.As(err, &failure) || failure.Class != "timeout" || failure.Stall == nil {
 		t.Fatalf("response %v err %v (%+v): want no decision and a stalled timeout", response, err, failure)
 	}
-	if len(events) != 1 || !events[0].Retried || events[0].Outcome != PolicyStallRetryFailed || events[0].RetryClass != "timeout" {
+	// One line per stalled attempt: the first (retried, the retry failed)
+	// and the retry's own (failed closed: no move left).
+	if len(events) != 2 || !events[0].Retried || events[0].Outcome != PolicyStallRetryFailed || events[0].RetryClass != "timeout" ||
+		events[1].Retried || events[1].Outcome != PolicyStallFailedClosed || events[1].Phase != PolicyStallPhaseBodyWrite {
 		t.Fatalf("stall events %+v", events)
 	}
 	retried, _ := turn.Session()
@@ -409,13 +418,24 @@ func TestPolicyStallFailsClosed(t *testing.T) {
 	}
 	// The turn's one move is spent: a further decide fails closed on the
 	// retried session and starts nothing.
-	before := fake.arrivals(persisted)
-	_, err = turn.Decide(context.Background(), bigDecisionRequest(t))
+	// Nothing more reaches the stalled replacement either: not a decide
+	// (even once its container would answer), not an append.
+	before, beforeRetried := fake.arrivals(persisted), fake.arrivals(*retried)
+	fake.set(0, stallNone)
+	fake.set(1, stallNone)
+	_, err = turn.Decide(context.Background(), sessionDecisionRequest(t))
 	if PolicyStallOf(err) == nil {
 		t.Fatalf("err = %v, want the stall", err)
 	}
-	if fake.arrivals(persisted) != before {
-		t.Fatal("the stalled episode session was asked again")
+	if _, err := turn.Append(context.Background(), PolicyAppendRequest{}); PolicyStallOf(err) == nil {
+		t.Fatalf("append err = %v, want the stall", err)
+	}
+	if fake.arrivals(persisted) != before || fake.arrivals(*retried) != beforeRetried || beforeRetried != 1 {
+		t.Fatalf("stalled sessions asked again: episode %d -> %d, replacement %d -> %d",
+			before, fake.arrivals(persisted), beforeRetried, fake.arrivals(*retried))
+	}
+	if len(events) != 2 {
+		t.Fatalf("a refused call logged a stall: %+v", events)
 	}
 	if starts, terminates, _, _ := fake.counts(); starts != 2 || terminates != 0 {
 		t.Fatalf("starts %d terminates %d: want 2 and 0", starts, terminates)
@@ -532,5 +552,129 @@ func TestPolicyStallLimitsOnlyOnEpisodeSessions(t *testing.T) {
 	if transport.HTTP2 == nil || transport.HTTP2.SendPingTimeout <= 0 || transport.HTTP2.PingTimeout <= 0 ||
 		transport.HTTP2.WriteByteTimeout <= 0 {
 		t.Fatalf("HTTP/2 health checks are not set: %+v", transport.HTTP2)
+	}
+}
+
+// stallRoundTripper is a transport that reports the connection and the
+// written body to the trace, then waits for the watch's cut before it acts:
+// it answers anyway (an answer racing the cut), or cancels the caller first.
+type stallRoundTripper struct {
+	body        []byte
+	afterCut    func()
+	answerAfter bool
+	arrivals    int
+}
+
+func (rt *stallRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	rt.arrivals++
+	if request.Body != nil {
+		_, _ = io.Copy(io.Discard, request.Body)
+	}
+	trace := httptrace.ContextClientTrace(request.Context())
+	trace.GotConn(httptrace.GotConnInfo{})
+	trace.WroteRequest(httptrace.WroteRequestInfo{})
+	<-request.Context().Done()
+	if rt.afterCut != nil {
+		rt.afterCut()
+	}
+	if !rt.answerAfter {
+		return nil, request.Context().Err()
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(rt.body)), Request: request,
+	}, nil
+}
+
+func roundTripperBackend(t *testing.T, rt http.RoundTripper) *PolicySessionBackend {
+	t.Helper()
+	client := NewPolicyServiceClient(PolicyServiceConfig{
+		BaseURL: "https://policy.invalid", ModalKey: fakeModalKey, ModalSecret: fakeModalSecret, TotalTimeout: 5 * time.Second,
+	})
+	client.http = &http.Client{Transport: rt}
+	backend, err := NewPolicySessionBackend(client, PolicySessionConfig{
+		IdleTimeout: 900 * time.Second, StartTimeout: time.Second,
+		StallBodyWriteTimeout: time.Second, StallFirstByteTimeout: 100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return backend
+}
+
+// An answer that races the cut in is dropped: the cut is what the turn acts
+// on (the session is left and suspect), so the attempt fails as the stall.
+func TestPolicyStallCutWinsOverARacingAnswer(t *testing.T) {
+	rt := &stallRoundTripper{body: readPolicyFixture(t, "decision_response.v1.json"), answerAfter: true}
+	backend := roundTripperBackend(t, rt)
+	client := backend.client.withStallLimits(backend.stall).WithSessionToken("tok.1")
+	response, err := client.Decide(context.Background(), sessionDecisionRequest(t))
+	stalled := PolicyStallOf(err)
+	if response != nil || stalled == nil || stalled.Phase != PolicyStallPhaseFirstByte {
+		t.Fatalf("response %v err %v: want the first-byte stall and no decision", response, err)
+	}
+}
+
+// A caller that goes away just after the cut does not undo it: the session
+// the client found stalled is suspect all the same.
+func TestPolicyStallIsSuspectThoughTheCallerLeft(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rt := &stallRoundTripper{afterCut: cancel}
+	backend := roundTripperBackend(t, rt)
+	persisted := PolicySession{ID: "sd-1", Token: "tok.1"}
+	turn := backend.Bind(&persisted, false)
+	var events []PolicyStallEvent
+	turn.OnStall(func(stalled PolicyStallEvent) { events = append(events, stalled) })
+	_, err := turn.Decide(ctx, sessionDecisionRequest(t))
+	if PolicyStallOf(err) == nil || !backend.suspect.has(persisted) {
+		t.Fatalf("err %v suspect %t: a stall cut before the caller left must make the session suspect",
+			err, backend.suspect.has(persisted))
+	}
+	if len(events) != 1 || events[0].Retried || events[0].Outcome != PolicyStallFailedClosed || rt.arrivals != 1 {
+		t.Fatalf("events %+v arrivals %d: want one stall failed closed, no retry", events, rt.arrivals)
+	}
+}
+
+// A deadline the watch has replaced cuts nothing, even if its timer fired
+// just as the next phase was armed.
+func TestPolicyStallReplacedDeadlineCutsNothing(t *testing.T) {
+	_, watch := watchPolicyStall(context.Background(), policyStallLimits{bodyWrite: time.Hour, firstByte: time.Hour}, 1)
+	watch.arm(PolicyStallPhaseBodyWrite, time.Hour)
+	expired := watch.generation
+	watch.arm(PolicyStallPhaseFirstByte, time.Hour)
+	watch.cut(PolicyStallPhaseBodyWrite, expired)
+	if stalled := watch.stop(); stalled != nil {
+		t.Fatalf("a replaced deadline cut the attempt: %+v", stalled)
+	}
+}
+
+// A first response byte reported before the written request ends the watch:
+// the late write arms no deadline.
+func TestPolicyStallFirstByteIsLatched(t *testing.T) {
+	_, watch := watchPolicyStall(context.Background(), policyStallLimits{bodyWrite: time.Hour, firstByte: time.Millisecond}, 1)
+	watch.arm(PolicyStallPhaseBodyWrite, time.Hour)
+	watch.answer()
+	watch.arm(PolicyStallPhaseFirstByte, time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
+	if stalled := watch.stop(); stalled != nil {
+		t.Fatalf("a write reported after the answer armed a deadline: %+v", stalled)
+	}
+}
+
+// A stall on the session a turn moved to for another reason (its own was
+// gone) fails the turn closed, and has its line.
+func TestPolicyStallAfterAMoveIsReported(t *testing.T) {
+	fake := newStallModalServer(t, 2)
+	backend := stallBackend(t, fake, testStallLimits, 5*time.Second)
+	persisted := stallPersisted(t, fake, backend)
+	old := fake.containerOf(persisted)
+	fake.set(old, stallGone)
+	fake.set(1-old, stallBody)
+	_, events, _, err := stallTurn(t, backend, &persisted, bigDecisionRequest(t))
+	if PolicyStallOf(err) == nil {
+		t.Fatalf("err = %v, want the stall", err)
+	}
+	if len(events) != 1 || events[0].Outcome != PolicyStallFailedClosed || events[0].MoveReason != PolicySessionGoneClass {
+		t.Fatalf("stall events %+v", events)
 	}
 }

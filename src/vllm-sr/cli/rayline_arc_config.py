@@ -702,6 +702,15 @@ class RaylineARCPolicyServiceConfig(BaseModel):
                 raise ValueError("sessions require base_url and no replicas")
             if not self.modal_key_env or not self.modal_secret_env:
                 raise ValueError("sessions require modal_key_env and modal_secret_env")
+            # Mirrors the Go loader: each stall bound fits the total timeout.
+            for field in (
+                "stall_body_write_timeout_seconds",
+                "stall_first_byte_timeout_seconds",
+            ):
+                if getattr(self.sessions, field) > self.total_timeout_seconds:
+                    raise ValueError(
+                        f"sessions.{field} must be between 0 and total_timeout_seconds"
+                    )
         return self
 
     @model_validator(mode="after")
