@@ -170,6 +170,11 @@ type PolicySessionConfig struct {
 	IdleTimeout   time.Duration
 	StartTimeout  time.Duration
 	ReplacedGrace time.Duration
+	// StallBodyWriteTimeout and StallFirstByteTimeout are a decide's
+	// per-attempt stall deadlines (policy_stall.go); zero selects
+	// DefaultPolicyStallBodyWriteTimeout and DefaultPolicyStallFirstByteTimeout.
+	StallBodyWriteTimeout time.Duration
+	StallFirstByteTimeout time.Duration
 }
 
 // PolicySessionBackend starts and ends the Modal sessions of a sessioned
@@ -190,6 +195,8 @@ type PolicySessionBackend struct {
 	// overflow is the session shared by turns past their caller's
 	// new-session budget (policy_session_overflow.go).
 	overflow *policyOverflowSession
+	// stall are the stall deadlines of a decide on an episode's session.
+	stall policyStallLimits
 }
 
 // suspectSessions remembers, by a hash of the token and until the session's
@@ -261,10 +268,17 @@ func NewPolicySessionBackend(client *PolicyServiceClient, config PolicySessionCo
 	if config.ReplacedGrace <= 0 {
 		config.ReplacedGrace = max(DefaultPolicySessionReplacedGrace, 2*client.config.TotalTimeout)
 	}
+	if config.StallBodyWriteTimeout <= 0 {
+		config.StallBodyWriteTimeout = DefaultPolicyStallBodyWriteTimeout
+	}
+	if config.StallFirstByteTimeout <= 0 {
+		config.StallFirstByteTimeout = DefaultPolicyStallFirstByteTimeout
+	}
 	return &PolicySessionBackend{
 		client: client, controlHTTP: noRedirectClient(client.http), config: config, now: time.Now, newKey: idempotencyKey,
 		suspect: newSuspectSessions(config.IdleTimeout, time.Now), transportRetryBudget: policySessionTransportRetryBudget,
 		overflow: newPolicyOverflowSession(),
+		stall:    policyStallLimits{bodyWrite: config.StallBodyWriteTimeout, firstByte: config.StallFirstByteTimeout},
 	}, nil
 }
 
@@ -496,6 +510,17 @@ type PolicySessionBinding struct {
 	// the commit that records its replacement. An ephemeral turn records no
 	// replacement, so it never sets one.
 	replaced *PolicySession
+	// onStall, when set, receives each stalled decide once its outcome is
+	// known (OnStall).
+	onStall func(PolicyStallEvent)
+}
+
+// OnStall sets the callback that receives each stalled decide of the turn,
+// once its outcome is known, for its log line.
+func (binding *PolicySessionBinding) OnStall(report func(PolicyStallEvent)) {
+	if binding != nil {
+		binding.onStall = report
+	}
 }
 
 // Decide asks the bound session for one decision.
@@ -523,7 +548,11 @@ func (binding *PolicySessionBinding) Decide(
 			}
 		}
 	}
+	started := time.Now()
 	response, err := binding.decide(ctx, request)
+	if stalled := PolicyStallOf(err); stalled != nil {
+		return binding.recoverStall(ctx, request, started, *stalled, err)
+	}
 	stale := err == nil && staleOwner(request, response)
 	transport := binding.transportRetryable(ctx, err)
 	if !stale && !transport && !policySessionLost(err) {
@@ -575,6 +604,82 @@ func (binding *PolicySessionBinding) Decide(
 	return response, err
 }
 
+// recoverStall answers a decide the client cut on a stall (policy_stall.go).
+// The stalled attempt fails closed: its session may still receive the body
+// and advance, so it is never asked again. A session this turn started is
+// ended now; the episode's own is suspect (decide marked it), and replaced
+// by the move, so it is ended once the turn commits. The turn then moves to
+// a new session, as its one move, and the decide is sent there once, on a
+// connection of its own, within the rest of the first attempt's budget.
+// Without a move left, a caller still waiting or the time for one, the turn
+// fails on the stall.
+func (binding *PolicySessionBinding) recoverStall(
+	ctx context.Context,
+	request PolicyDecisionRequest,
+	started time.Time,
+	stalled PolicyStallEvent,
+	stallErr error,
+) (*PolicyDecisionResponse, error) {
+	deadline := started.Add(binding.backend.client.config.TotalTimeout)
+	if binding.moved || ctx.Err() != nil || binding.pastDeadline() ||
+		time.Until(deadline) < policyStallRetryMinBudget {
+		stalled.Outcome = PolicyStallFailedClosed
+		binding.reportStall(stalled)
+		return nil, stallErr
+	}
+	if !binding.onPersisted() {
+		binding.endStale(ctx)
+	}
+	binding.moved = true
+	binding.moveReason, binding.moveError = "stall_"+stalled.Phase, ""
+	stalled.MoveReason = binding.moveReason
+	retryCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	if startErr := binding.moveOff(retryCtx); startErr != nil {
+		// The turn fails on the stall, as it would have without the move.
+		stalled.Outcome, stalled.RetryClass = PolicyStallRetryFailed, policyFailureClassOf(startErr)
+		binding.reportStall(stalled)
+		return nil, stallErr
+	}
+	stalled.Retried = true
+	client, release := binding.backend.client.withFreshConnection()
+	defer release()
+	response, err := binding.decideWith(retryCtx, client, request)
+	if err == nil && staleOwner(request, response) || policySessionUnrecognised(err) {
+		// As after any move: a replacement that answered stale or
+		// unrecognised is this turn's, and the turn fails, so it is ended.
+		binding.endStale(ctx)
+	}
+	if err != nil {
+		stalled.Outcome, stalled.RetryClass = PolicyStallRetryFailed, policyFailureClassOf(err)
+	} else {
+		stalled.Outcome = PolicyStallRecovered
+	}
+	binding.reportStall(stalled)
+	return response, err
+}
+
+func (binding *PolicySessionBinding) reportStall(stalled PolicyStallEvent) {
+	if binding.onStall != nil {
+		binding.onStall(stalled)
+	}
+}
+
+// policyFailureClassOf is a failure's class for a log field.
+func policyFailureClassOf(err error) string {
+	var failure *PolicyServiceError
+	switch {
+	case err == nil:
+		return ""
+	case errors.As(err, &failure):
+		return failure.Class
+	case errors.Is(err, ErrPolicyLookupDeadline):
+		return "lookup_deadline"
+	default:
+		return "other"
+	}
+}
+
 // endStale ends, off the turn's path, the current session, which answered
 // for a stale package. A private turn's session is kept for its release,
 // which reaches it before Release ends it with the rest it started.
@@ -592,10 +697,25 @@ func (binding *PolicySessionBinding) decide(
 	ctx context.Context,
 	request PolicyDecisionRequest,
 ) (*PolicyDecisionResponse, error) {
+	return binding.decideWith(ctx, binding.backend.client, request)
+}
+
+// decideWith is decide over the given client (the backend's, or one on a
+// fresh connection). A decide on an episode's session is watched for a stall;
+// one on the shared overflow session is not: it is relaxed, holds no
+// episode, and its turn retires it on any failure without an answer.
+func (binding *PolicySessionBinding) decideWith(
+	ctx context.Context,
+	client *PolicyServiceClient,
+	request PolicyDecisionRequest,
+) (*PolicyDecisionResponse, error) {
 	if binding.pastDeadline() {
 		return nil, ErrPolicyLookupDeadline
 	}
-	response, err := binding.backend.client.WithSessionToken(binding.current.Token).Decide(ctx, request)
+	if !binding.overflow {
+		client = client.withStallLimits(binding.backend.stall)
+	}
+	response, err := client.WithSessionToken(binding.current.Token).Decide(ctx, request)
 	if policySessionUncertain(err) && !errors.Is(ctx.Err(), context.Canceled) {
 		binding.backend.suspect.mark(*binding.current)
 	}

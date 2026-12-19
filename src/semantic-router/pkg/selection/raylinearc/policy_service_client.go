@@ -54,10 +54,25 @@ type PolicyServiceConfig struct {
 // timeout.
 const DefaultPolicyServiceConnectTimeout = 5 * time.Second
 
+// The HTTP/2 health checks of the client's connections. A connection that
+// reads nothing for the ping interval is pinged, and closed when the ping is
+// not answered in time; one that cannot write a byte for the write-byte
+// timeout is closed. Either way its calls fail and the next ones dial anew,
+// rather than queue behind a dead socket.
+const (
+	policyHTTP2PingInterval     = 15 * time.Second
+	policyHTTP2PingTimeout      = 5 * time.Second
+	policyHTTP2WriteByteTimeout = 10 * time.Second
+)
+
 // PolicyServiceClient calls the policy service's decide and packages endpoints.
 type PolicyServiceClient struct {
 	config PolicyServiceConfig
 	http   *http.Client
+	// stall, when watched, cuts a decide whose body write or first response
+	// byte overruns (policy_stall.go). Only a session binding sets it: it
+	// alone can move a cut turn somewhere the late body cannot reach.
+	stall policyStallLimits
 }
 
 // PolicyServiceError is a failure with a bounded class for metrics and logs:
@@ -81,6 +96,9 @@ type PolicyServiceError struct {
 	// any credential the request carried redacted, bounded for a log field.
 	// Error never prints it.
 	Cause string
+	// Stall is the stalled phase of a decide the client cut (class timeout),
+	// nil for any other failure.
+	Stall *PolicyStallEvent
 }
 
 func (err *PolicyServiceError) Error() string {
@@ -348,6 +366,11 @@ func NewPolicyServiceClient(config PolicyServiceConfig) *PolicyServiceClient {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DialContext = (&net.Dialer{Timeout: connect, KeepAlive: 30 * time.Second}).DialContext
 	transport.TLSHandshakeTimeout = connect
+	transport.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout:  policyHTTP2PingInterval,
+		PingTimeout:      policyHTTP2PingTimeout,
+		WriteByteTimeout: policyHTTP2WriteByteTimeout,
+	}
 	return &PolicyServiceClient{config: config, http: &http.Client{Transport: transport}}
 }
 
@@ -362,6 +385,31 @@ func (client *PolicyServiceClient) WithSessionToken(token string) *PolicyService
 	routed.config.SessionToken = token
 	routed.http = noRedirectClient(client.http)
 	return &routed
+}
+
+// withStallLimits is this client with each decide watched for a stall.
+func (client *PolicyServiceClient) withStallLimits(limits policyStallLimits) *PolicyServiceClient {
+	if client == nil || !limits.watched() {
+		return client
+	}
+	watched := *client
+	watched.stall = limits
+	return &watched
+}
+
+// withFreshConnection is this client on a transport of its own that keeps
+// no connection: its one call dials anew, so it never waits behind a
+// connection an earlier call stalled on. The returned func releases it.
+func (client *PolicyServiceClient) withFreshConnection() (*PolicyServiceClient, func()) {
+	base, ok := client.http.Transport.(*http.Transport)
+	if !ok {
+		return client, func() {}
+	}
+	transport := base.Clone()
+	transport.DisableKeepAlives = true
+	fresh := *client
+	fresh.http = &http.Client{Transport: transport, CheckRedirect: client.http.CheckRedirect}
+	return &fresh, transport.CloseIdleConnections
 }
 
 // noRedirectClient shares a client's connections but never follows a
@@ -599,8 +647,21 @@ func (client *PolicyServiceClient) doTraced(
 	ctx, cancel := context.WithTimeout(ctx, client.config.TotalTimeout)
 	defer cancel()
 	ctx, trace := withPolicyHTTPTrace(ctx)
-	body, err := client.exchange(ctx, method, path, payload)
+	var watch *policyStallWatch
+	if client.stall.watched() {
+		ctx, watch = watchPolicyStall(ctx, client.stall, int64(len(payload)))
+	}
+	body, err := client.exchange(ctx, method, path, payload, watch)
+	var stalled *PolicyStallEvent
+	if watch != nil {
+		stalled = watch.stop()
+	}
 	timing := trace.snapshot()
+	var cut *errPolicyStall
+	if err != nil && stalled != nil && errors.As(context.Cause(ctx), &cut) {
+		// The watch cut the attempt: a timeout, with the phase it stalled in.
+		err = &PolicyServiceError{Class: "timeout", Stall: stalled, Cause: "policy service " + stalled.Phase + " stall"}
+	}
 	var failure *PolicyServiceError
 	if errors.As(err, &failure) {
 		failure.HTTPTiming = timing
@@ -613,6 +674,7 @@ func (client *PolicyServiceClient) exchange(
 	method string,
 	path string,
 	payload []byte,
+	watch *policyStallWatch,
 ) ([]byte, error) {
 	var reader io.Reader
 	if payload != nil {
@@ -622,6 +684,12 @@ func (client *PolicyServiceClient) exchange(
 	request, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
 	if err != nil {
 		return nil, &PolicyServiceError{Class: "request"}
+	}
+	if payload != nil && watch != nil {
+		// The watch counts what the transport takes of the body, for the
+		// stall's log line; the length and a rewind stay as they were.
+		request.Body = watch.body(payload)
+		request.GetBody = func() (io.ReadCloser, error) { return watch.body(payload), nil }
 	}
 	if payload != nil {
 		request.Header.Set("Content-Type", "application/json")
