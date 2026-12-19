@@ -175,6 +175,9 @@ type PolicySessionConfig struct {
 	// DefaultPolicyStallBodyWriteTimeout and DefaultPolicyStallFirstByteTimeout.
 	StallBodyWriteTimeout time.Duration
 	StallFirstByteTimeout time.Duration
+	// StallFirstByteDeltaTimeout is StallFirstByteTimeout for a delta
+	// decide; zero selects DefaultPolicyStallFirstByteDeltaTimeout.
+	StallFirstByteDeltaTimeout time.Duration
 }
 
 // PolicySessionBackend starts and ends the Modal sessions of a sessioned
@@ -274,11 +277,17 @@ func NewPolicySessionBackend(client *PolicyServiceClient, config PolicySessionCo
 	if config.StallFirstByteTimeout <= 0 {
 		config.StallFirstByteTimeout = DefaultPolicyStallFirstByteTimeout
 	}
+	if config.StallFirstByteDeltaTimeout <= 0 {
+		config.StallFirstByteDeltaTimeout = DefaultPolicyStallFirstByteDeltaTimeout
+	}
 	return &PolicySessionBackend{
 		client: client, controlHTTP: noRedirectClient(client.http), config: config, now: time.Now, newKey: idempotencyKey,
 		suspect: newSuspectSessions(config.IdleTimeout, time.Now), transportRetryBudget: policySessionTransportRetryBudget,
 		overflow: newPolicyOverflowSession(),
-		stall:    policyStallLimits{bodyWrite: config.StallBodyWriteTimeout, firstByte: config.StallFirstByteTimeout},
+		stall: policyStallLimits{
+			bodyWrite: config.StallBodyWriteTimeout, firstByte: config.StallFirstByteTimeout,
+			firstByteDelta: config.StallFirstByteDeltaTimeout,
+		},
 	}, nil
 }
 
@@ -735,7 +744,7 @@ func (binding *PolicySessionBinding) decideWith(
 		return nil, stallErr
 	}
 	if !binding.overflow {
-		client = client.withStallLimits(binding.backend.stall)
+		client = client.withStallLimits(binding.backend.stall.forRequest(request))
 	}
 	response, err := client.WithSessionToken(binding.current.Token).Decide(ctx, request)
 	if PolicyStallOf(err) != nil {

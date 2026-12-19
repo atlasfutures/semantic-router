@@ -191,6 +191,7 @@ func stallBackend(t *testing.T, fake *stallModalServer, limits policyStallLimits
 	backend, err := NewPolicySessionBackend(client, PolicySessionConfig{
 		IdleTimeout: 900 * time.Second, StartTimeout: time.Second, ReplacedGrace: time.Millisecond,
 		StallBodyWriteTimeout: limits.bodyWrite, StallFirstByteTimeout: limits.firstByte,
+		StallFirstByteDeltaTimeout: limits.firstByteDelta,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -545,7 +546,8 @@ func TestPolicyStallLimitsOnlyOnEpisodeSessions(t *testing.T) {
 		t.Fatal("an episode decide is not watched")
 	}
 	defaults := stallBackend(t, fake, policyStallLimits{}, 60*time.Second)
-	if defaults.stall.bodyWrite != DefaultPolicyStallBodyWriteTimeout || defaults.stall.firstByte != DefaultPolicyStallFirstByteTimeout {
+	if defaults.stall.bodyWrite != DefaultPolicyStallBodyWriteTimeout || defaults.stall.firstByte != DefaultPolicyStallFirstByteTimeout ||
+		defaults.stall.firstByteDelta != DefaultPolicyStallFirstByteDeltaTimeout {
 		t.Fatalf("defaults %+v", defaults.stall)
 	}
 	transport := backend.client.http.Transport.(*http.Transport)
@@ -676,5 +678,65 @@ func TestPolicyStallAfterAMoveIsReported(t *testing.T) {
 	}
 	if len(events) != 1 || events[0].Outcome != PolicyStallFailedClosed || events[0].MoveReason != PolicySessionGoneClass {
 		t.Fatalf("stall events %+v", events)
+	}
+}
+
+// deltaDecisionRequest is a delta decide: a shell and the messages after a
+// staged turn.
+func deltaDecisionRequest(t *testing.T) PolicyDecisionRequest {
+	t.Helper()
+	request := sessionDecisionRequest(t)
+	request.Request = PolicyClientRequest{Shell: PolicyShellMessages, System: json.RawMessage(`[]`), Tools: json.RawMessage(`[]`)}
+	request.TurnDelta = &PolicyTurnDelta{
+		BasePrefixDigest: strings.Repeat("a", 64), Messages: []json.RawMessage{json.RawMessage(`{"role":"user","content":"next"}`)},
+	}
+	return request
+}
+
+// The stall the ingress shows: the client writes the whole body at once,
+// and the answer does not begin. The first-byte deadline cuts it (the
+// write deadline never fires: the body was written in milliseconds), and
+// the turn recovers on a fresh session. A delta decide, which encodes only
+// its new messages, is cut at its own, shorter bound; a full decide held as
+// long is not.
+func TestPolicyStallHeldAnswerAfterAnImmediateWrite(t *testing.T) {
+	fake := newStallModalServer(t, 2)
+	limits := policyStallLimits{bodyWrite: 300 * time.Millisecond, firstByte: 3 * time.Second, firstByteDelta: 500 * time.Millisecond}
+	backend := stallBackend(t, fake, limits, 10*time.Second)
+	persisted := stallPersisted(t, fake, backend)
+	old := fake.containerOf(persisted)
+	fake.set(old, stallHold)
+	fake.mu.Lock()
+	fake.hold = 1500 * time.Millisecond
+	fake.mu.Unlock()
+
+	turn, events, response, err := stallTurn(t, backend, &persisted, deltaDecisionRequest(t))
+	if err != nil || response == nil {
+		t.Fatalf("the held delta was not recovered: %v", err)
+	}
+	if moved, changed := turn.Session(); !changed || fake.containerOf(*moved) == old {
+		t.Fatal("the held delta did not move to a fresh session on another container")
+	}
+	if len(events) != 1 {
+		t.Fatalf("stall events %+v", events)
+	}
+	stalled := events[0]
+	if stalled.Phase != PolicyStallPhaseFirstByte || stalled.Outcome != PolicyStallRecovered || !stalled.Retried ||
+		stalled.SentBytes != stalled.BodyBytes || stalled.ElapsedMillis < 450 || stalled.ElapsedMillis > 1200 {
+		t.Fatalf("stall %+v: want a first-byte cut near the delta bound after the whole body was written", stalled)
+	}
+
+	// A full decide held as long is within its own bound: not cut.
+	again := stallPersisted(t, fake, backend)
+	fake.set(fake.containerOf(again), stallHold)
+	full, fullEvents, response, err := stallTurn(t, backend, &again, sessionDecisionRequest(t))
+	if err != nil || response == nil || len(fullEvents) != 0 {
+		t.Fatalf("a full decide within its bound was cut: %v %+v", err, fullEvents)
+	}
+	if _, changed := full.Session(); changed {
+		t.Fatal("a full decide within its bound moved")
+	}
+	if response.HTTPTiming.WroteMillis > 100 || response.HTTPTiming.FirstByteMillis < 1400 {
+		t.Fatalf("timing %+v: want an immediate write and a held answer", response.HTTPTiming)
 	}
 }
