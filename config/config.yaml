@@ -2043,6 +2043,10 @@ recipes:
                 # sticky sessions at base_url instead: each episode holds one
                 # Modal session (idle_timeout_seconds 900, start_timeout_seconds
                 # 10 by default). Exclusive with replicas; needs the proxy key.
+                # A decide whose body write overruns
+                # stall_body_write_timeout_seconds (8) or whose answer overruns
+                # stall_first_byte_timeout_seconds (30) after the body is written
+                # is cut and sent once more on a new session.
                 sessions: {}
                 modal_key_env: RAYLINE_ARC_MODAL_KEY
                 modal_secret_env: RAYLINE_ARC_MODAL_SECRET
