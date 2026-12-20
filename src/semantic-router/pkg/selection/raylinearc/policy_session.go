@@ -506,6 +506,10 @@ type PolicySessionBinding struct {
 	// onStall, when set, receives each stalled decide once its outcome is
 	// known (OnStall).
 	onStall func(PolicyStallEvent)
+	// stalled holds, by token, the stall each session of the turn was cut
+	// on: such a session may still receive that body and advance, so no
+	// later call of the turn is sent to it; it fails on that stall instead.
+	stalled map[string]error
 }
 
 // OnStall sets the callback that receives each stalled decide of the turn,
@@ -537,6 +541,11 @@ func (binding *PolicySessionBinding) Decide(
 				return nil, err
 			}
 		}
+	}
+	if stallErr := binding.stalledCurrent(); stallErr != nil {
+		// The turn's session was cut on a stall and not left: it fails on
+		// that stall, and nothing more is sent to it.
+		return nil, stallErr
 	}
 	started := time.Now()
 	response, err := binding.decide(ctx, request)
@@ -590,6 +599,11 @@ func (binding *PolicySessionBinding) Decide(
 		// The replacement is this turn's: one that answered stale, or
 		// unrecognised (the turn fails, so nothing persists it), is ended.
 		binding.endStale(ctx)
+	}
+	if stalled := PolicyStallOf(err); stalled != nil {
+		// The move is spent: the replacement's stall fails the turn closed.
+		stalled.Outcome, stalled.MoveReason = PolicyStallFailedClosed, binding.moveReason
+		binding.reportStall(*stalled)
 	}
 	return response, err
 }
@@ -646,6 +660,11 @@ func (binding *PolicySessionBinding) recoverStall(
 		stalled.Outcome = PolicyStallRecovered
 	}
 	binding.reportStall(stalled)
+	if retryStall := PolicyStallOf(err); retryStall != nil {
+		// The retry stalled too: its own line, failed closed (no move left).
+		retryStall.Outcome, retryStall.MoveReason = PolicyStallFailedClosed, binding.moveReason
+		binding.reportStall(*retryStall)
+	}
 	return response, err
 }
 
@@ -700,12 +719,33 @@ func (binding *PolicySessionBinding) decideWith(
 	if binding.pastDeadline() {
 		return nil, ErrPolicyLookupDeadline
 	}
+	if stallErr := binding.stalledCurrent(); stallErr != nil {
+		return nil, stallErr
+	}
 	client = client.withStallLimits(binding.backend.stall)
 	response, err := client.WithSessionToken(binding.current.Token).Decide(ctx, request)
-	if policySessionUncertain(err) && !errors.Is(ctx.Err(), context.Canceled) {
+	if PolicyStallOf(err) != nil {
+		// A cut is the client's own finding about the session, whatever the
+		// caller did since: it is suspect for later turns and left by this
+		// one.
+		binding.backend.suspect.mark(*binding.current)
+		if binding.stalled == nil {
+			binding.stalled = map[string]error{}
+		}
+		binding.stalled[binding.current.Token] = err
+	} else if policySessionUncertain(err) && !errors.Is(ctx.Err(), context.Canceled) {
 		binding.backend.suspect.mark(*binding.current)
 	}
 	return response, err
+}
+
+// stalledCurrent is the stall the current session was cut on in this turn,
+// nil for none.
+func (binding *PolicySessionBinding) stalledCurrent() error {
+	if binding.current == nil {
+		return nil
+	}
+	return binding.stalled[binding.current.Token]
 }
 
 // transportRetryable reports a transport failure the turn may move on: one
@@ -921,6 +961,9 @@ func (binding *PolicySessionBinding) Append(
 ) (*PolicyAppendResponse, error) {
 	if binding == nil || binding.current == nil {
 		return nil, &PolicyServiceError{Class: PolicySessionGoneClass}
+	}
+	if stallErr := binding.stalledCurrent(); stallErr != nil {
+		return nil, stallErr
 	}
 	return binding.backend.client.WithSessionToken(binding.current.Token).Append(ctx, request)
 }

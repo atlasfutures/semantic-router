@@ -658,8 +658,11 @@ func (client *PolicyServiceClient) doTraced(
 	}
 	timing := trace.snapshot()
 	var cut *errPolicyStall
-	if err != nil && stalled != nil && errors.As(context.Cause(ctx), &cut) {
-		// The watch cut the attempt: a timeout, with the phase it stalled in.
+	if stalled != nil && errors.As(context.Cause(ctx), &cut) {
+		// The watch cut the attempt: a timeout, with the phase it stalled
+		// in, even if an answer raced the cut in. The cut is what the turn
+		// acts on (the session is left), so the answer is dropped.
+		body = nil
 		err = &PolicyServiceError{Class: "timeout", Stall: stalled, Cause: "policy service " + stalled.Phase + " stall"}
 	}
 	var failure *PolicyServiceError

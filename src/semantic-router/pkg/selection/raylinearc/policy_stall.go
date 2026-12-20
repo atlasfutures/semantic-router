@@ -129,8 +129,14 @@ type policyStallWatch struct {
 	timer   *time.Timer
 	stalled *PolicyStallEvent
 	done    bool
-	sent    *atomic.Int64
-	total   int64
+	// generation names the armed deadline: a timer that fired just as it
+	// was replaced finds a newer generation and cuts nothing.
+	generation uint64
+	// answered latches the first response byte: the trace may report it
+	// before the written request, which must then arm nothing.
+	answered bool
+	sent     *atomic.Int64
+	total    int64
 }
 
 // watchPolicyStall attaches a stall watch to ctx. The returned context is
@@ -151,7 +157,7 @@ func watchPolicyStall(
 		WroteRequest: func(httptrace.WroteRequestInfo) {
 			watch.arm(PolicyStallPhaseFirstByte, limits.firstByte)
 		},
-		GotFirstResponseByte: func() { watch.arm("", 0) },
+		GotFirstResponseByte: func() { watch.answer() },
 	}
 	return httptrace.WithClientTrace(ctx, trace), watch
 }
@@ -160,22 +166,38 @@ func watchPolicyStall(
 func (watch *policyStallWatch) arm(phase string, limit time.Duration) {
 	watch.mu.Lock()
 	defer watch.mu.Unlock()
-	if watch.done || watch.stalled != nil {
+	if watch.done || watch.stalled != nil || watch.answered {
 		return
 	}
+	watch.disarm()
+	if phase == "" || limit <= 0 {
+		return
+	}
+	generation := watch.generation
+	watch.timer = time.AfterFunc(limit, func() { watch.cut(phase, generation) })
+}
+
+// answer latches the first response byte and disarms the watch.
+func (watch *policyStallWatch) answer() {
+	watch.mu.Lock()
+	defer watch.mu.Unlock()
+	watch.answered = true
+	watch.disarm()
+}
+
+// disarm stops the running deadline and retires its generation; the caller
+// holds mu.
+func (watch *policyStallWatch) disarm() {
 	if watch.timer != nil {
 		watch.timer.Stop()
 		watch.timer = nil
 	}
-	if phase == "" || limit <= 0 {
-		return
-	}
-	watch.timer = time.AfterFunc(limit, func() { watch.cut(phase) })
+	watch.generation++
 }
 
-func (watch *policyStallWatch) cut(phase string) {
+func (watch *policyStallWatch) cut(phase string, generation uint64) {
 	watch.mu.Lock()
-	if watch.done || watch.stalled != nil {
+	if watch.done || watch.stalled != nil || watch.answered || generation != watch.generation {
 		watch.mu.Unlock()
 		return
 	}
@@ -195,9 +217,7 @@ func (watch *policyStallWatch) stop() *PolicyStallEvent {
 	watch.mu.Lock()
 	defer watch.mu.Unlock()
 	watch.done = true
-	if watch.timer != nil {
-		watch.timer.Stop()
-	}
+	watch.disarm()
 	watch.cancel(nil)
 	if watch.stalled == nil {
 		return nil
