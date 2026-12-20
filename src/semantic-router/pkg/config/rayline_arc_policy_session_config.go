@@ -37,11 +37,14 @@ type RaylineARCPolicySessionsConfig struct {
 	// the decide's own work (a full rebuild at worst); zero selects 25. Past
 	// it the decide is cut and moved as for a body-write stall. This is the
 	// bound that catches a body the ingress holds back after the client has
-	// written it. It covers a body's first MB; each MB past it adds 15 s,
-	// as a larger conversation takes longer to rebuild.
+	// written it. It covers the first MB of the episode's full context;
+	// each MB past it adds 25 s, as a larger conversation takes longer to
+	// rebuild.
 	StallFirstByteTimeoutSeconds int `yaml:"stall_first_byte_timeout_seconds,omitempty"`
 	// StallFirstByteDeltaTimeoutSeconds is the same bound for a delta decide
-	// (turn_delta), which encodes only the new messages; zero selects 10.
+	// (turn_delta), which encodes only the new messages; zero selects 10. It
+	// scales with the full context as the full bound does: a delta decide
+	// may rebuild its conversation too.
 	StallFirstByteDeltaTimeoutSeconds int `yaml:"stall_first_byte_delta_timeout_seconds,omitempty"`
 }
 

@@ -1061,6 +1061,9 @@ func (selector *raylineARCSelector) selectViaPolicyService(
 		deltaRequest.TurnDelta = &raylinearc.PolicyTurnDelta{
 			BasePrefixDigest: deltaBase.prefixDigest, Messages: messages[deltaBase.count:],
 		}
+		// The service may rebuild the whole context for a delta (its staged
+		// turn evicted, or the turn moved): its stall bound scales on that.
+		deltaRequest.ContextBytes = request.Request.ContextBytes()
 		response, err = throughBusy(deltaRequest, firstBusyWait)
 		if policyDeltaRefused(err) {
 			// The service holds no staged turn this delta extends, or cannot

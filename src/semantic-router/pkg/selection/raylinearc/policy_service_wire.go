@@ -123,6 +123,20 @@ type PolicyClientRequest struct {
 	Shell string `json:"-"`
 }
 
+// ContextBytes is about the size of the request in full: its raw members'
+// bytes, without encoding it. A delta decide declares it for the stall watch
+// (PolicyDecisionRequest.ContextBytes).
+func (request PolicyClientRequest) ContextBytes() int64 {
+	size := len(request.System) + len(request.Tools) + len(request.Messages)
+	for _, item := range request.Input {
+		size += len(item)
+	}
+	if request.Instructions != nil {
+		size += len(*request.Instructions)
+	}
+	return int64(size)
+}
+
 // The two shells a delta decide's request can be (PolicyClientRequest.Shell).
 const (
 	PolicyShellMessages = "messages"
@@ -353,6 +367,8 @@ type policyDecisionEnvelope struct {
 	Stage   *bool    `json:"stage,omitempty"`
 	// TurnDelta is written after the request, its messages byte for byte.
 	TurnDelta *PolicyTurnDelta `json:"-"`
+	// ContextBytes is never sent.
+	ContextBytes int64 `json:"-"`
 }
 
 // EncodePolicyDecisionRequest is the decide body: every field as json.Marshal
@@ -518,6 +534,11 @@ type PolicyDecisionRequest struct {
 	// TurnDelta replaces the conversation with the messages after a staged
 	// turn; Request is then the shell only (Shell). Omitted otherwise.
 	TurnDelta *PolicyTurnDelta `json:"turn_delta,omitempty"`
+	// ContextBytes is the size of the episode's full context, the client
+	// request in full (PolicyClientRequest.ContextBytes), which a delta
+	// decide's body does not carry. Never sent: the stall watch scales a
+	// decide's first-byte bound on it (policy_stall.go). Zero: the body's.
+	ContextBytes int64 `json:"-"`
 }
 
 // PolicyMember is the decide request's policy: the public routing.policy as
