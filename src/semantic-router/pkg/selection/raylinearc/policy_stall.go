@@ -1,0 +1,237 @@
+/*
+Copyright 2025 vLLM Semantic Router.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package raylinearc
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net/http/httptrace"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// A policy service behind an ingress proxy can stall one request's upload:
+// the proxy takes the request but its body reaches the container late (or
+// never), while the same container keeps serving other requests. The service
+// reads the whole body before it touches any episode state, so a decide
+// whose body never fully arrived is never processed; one that arrives late is
+// processed late, after its caller gave up.
+//
+// A sessioned decide is therefore watched in two phases, each with its own
+// deadline:
+//   - body write: from the moment the request has a connection until the
+//     transport has written the whole body. Under HTTP/2 flow control a body
+//     the far side is not taking blocks here.
+//   - first byte: from the written body until the first response byte. The
+//     service answers only once the decide is done, so this phase holds the
+//     decide's own work as well as any body the proxy holds back; its bound
+//     is the larger one.
+//
+// A stalled attempt is cut and fails closed. Its session may still receive
+// the body and advance, so it is never asked again: the binding moves the turn
+// to a new session, once (PolicySessionBinding.Decide).
+const (
+	// PolicyStallPhaseBodyWrite is a request body the transport could not
+	// finish writing in time.
+	PolicyStallPhaseBodyWrite = "body_write"
+	// PolicyStallPhaseFirstByte is a written request that got no response
+	// byte in time.
+	PolicyStallPhaseFirstByte = "first_byte"
+
+	// DefaultPolicyStallBodyWriteTimeout bounds the body write. A decide's
+	// body is written in well under a second when the far side takes it.
+	DefaultPolicyStallBodyWriteTimeout = 8 * time.Second
+	// DefaultPolicyStallFirstByteTimeout bounds the wait for the answer once
+	// the body is written. It is set well above the slowest decide's own
+	// work (a full rebuild of the largest conversation), and low enough that
+	// a retry on a fresh session, which may need that rebuild too, fits in
+	// the rest of a 60 s budget.
+	DefaultPolicyStallFirstByteTimeout = 30 * time.Second
+	// policyStallRetryMinBudget is the least time a stall retry must have
+	// left: a session start and a decide. With less, the turn fails closed
+	// on the stall rather than send a decide that cannot finish.
+	policyStallRetryMinBudget = 2 * time.Second
+)
+
+// Outcomes of a stall, as its log line names them.
+const (
+	// PolicyStallRecovered is a stall whose retry on a new session answered.
+	PolicyStallRecovered = "recovered"
+	// PolicyStallRetryFailed is a stall whose retry failed too.
+	PolicyStallRetryFailed = "retry_failed"
+	// PolicyStallFailedClosed is a stall the turn did not retry: its one
+	// move was spent, its caller had gone, or too little time was left.
+	PolicyStallFailedClosed = "failed_closed"
+)
+
+// policyStallLimits are a decide's per-attempt stall deadlines; zero is
+// unwatched.
+type policyStallLimits struct {
+	bodyWrite time.Duration
+	firstByte time.Duration
+}
+
+func (limits policyStallLimits) watched() bool {
+	return limits.bodyWrite > 0 || limits.firstByte > 0
+}
+
+// errPolicyStall is the cancel cause of a cut attempt.
+type errPolicyStall struct{ phase string }
+
+func (err *errPolicyStall) Error() string { return "policy service " + err.phase + " stall" }
+
+// PolicyStallEvent is one stalled decide, for its one log line. It carries
+// no session token and no body content.
+type PolicyStallEvent struct {
+	Phase string
+	// ElapsedMillis is the stalled attempt's time from its start to its cut.
+	ElapsedMillis float64
+	// BodyBytes is the request body's size; SentBytes how much of it the
+	// transport had taken when the attempt was cut (at least what reached
+	// the socket, at most the whole body).
+	BodyBytes int64
+	SentBytes int64
+	// Retried reports a new session started for the retry, and Outcome what
+	// came of the stall; RetryClass is the retry's failure class, if any.
+	Retried    bool
+	Outcome    string
+	RetryClass string
+	// MoveReason is the turn's move reason after the stall.
+	MoveReason string
+}
+
+// policyStallWatch cuts one attempt that stalls: it arms the body-write
+// deadline once the request has a connection, the first-byte deadline once
+// the body is written, and disarms on the first response byte.
+type policyStallWatch struct {
+	limits policyStallLimits
+	cancel context.CancelCauseFunc
+	start  time.Time
+
+	mu      sync.Mutex
+	timer   *time.Timer
+	stalled *PolicyStallEvent
+	done    bool
+	sent    *atomic.Int64
+	total   int64
+}
+
+// watchPolicyStall attaches a stall watch to ctx. The returned context is
+// cancelled, with an *errPolicyStall cause, when a phase overruns.
+func watchPolicyStall(
+	ctx context.Context,
+	limits policyStallLimits,
+	bodyBytes int64,
+) (context.Context, *policyStallWatch) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	watch := &policyStallWatch{
+		limits: limits, cancel: cancel, start: time.Now(), sent: &atomic.Int64{}, total: bodyBytes,
+	}
+	trace := &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) {
+			watch.arm(PolicyStallPhaseBodyWrite, limits.bodyWrite)
+		},
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			watch.arm(PolicyStallPhaseFirstByte, limits.firstByte)
+		},
+		GotFirstResponseByte: func() { watch.arm("", 0) },
+	}
+	return httptrace.WithClientTrace(ctx, trace), watch
+}
+
+// arm replaces the running deadline with one for phase (none for zero).
+func (watch *policyStallWatch) arm(phase string, limit time.Duration) {
+	watch.mu.Lock()
+	defer watch.mu.Unlock()
+	if watch.done || watch.stalled != nil {
+		return
+	}
+	if watch.timer != nil {
+		watch.timer.Stop()
+		watch.timer = nil
+	}
+	if phase == "" || limit <= 0 {
+		return
+	}
+	watch.timer = time.AfterFunc(limit, func() { watch.cut(phase) })
+}
+
+func (watch *policyStallWatch) cut(phase string) {
+	watch.mu.Lock()
+	if watch.done || watch.stalled != nil {
+		watch.mu.Unlock()
+		return
+	}
+	watch.stalled = &PolicyStallEvent{
+		Phase:         phase,
+		ElapsedMillis: sinceMillis(watch.start, time.Now()),
+		BodyBytes:     watch.total,
+		SentBytes:     watch.sent.Load(),
+	}
+	watch.mu.Unlock()
+	watch.cancel(&errPolicyStall{phase: phase})
+}
+
+// stop disarms the watch once the exchange is over and reports its stall,
+// nil for none.
+func (watch *policyStallWatch) stop() *PolicyStallEvent {
+	watch.mu.Lock()
+	defer watch.mu.Unlock()
+	watch.done = true
+	if watch.timer != nil {
+		watch.timer.Stop()
+	}
+	watch.cancel(nil)
+	if watch.stalled == nil {
+		return nil
+	}
+	stalled := *watch.stalled
+	return &stalled
+}
+
+// body counts the bytes the transport reads from a request body.
+// A rewind (GetBody) starts the count again.
+func (watch *policyStallWatch) body(payload []byte) io.ReadCloser {
+	watch.sent.Store(0)
+	return &countingBody{reader: bytes.NewReader(payload), sent: watch.sent}
+}
+
+type countingBody struct {
+	reader io.Reader
+	sent   *atomic.Int64
+}
+
+func (body *countingBody) Read(buffer []byte) (int, error) {
+	read, err := body.reader.Read(buffer)
+	body.sent.Add(int64(read))
+	return read, err
+}
+
+func (*countingBody) Close() error { return nil }
+
+// PolicyStallOf is the stall a decide failed on, nil for any other outcome.
+func PolicyStallOf(err error) *PolicyStallEvent {
+	var failure *PolicyServiceError
+	if !errors.As(err, &failure) || failure.Stall == nil {
+		return nil
+	}
+	stalled := *failure.Stall
+	return &stalled
+}
