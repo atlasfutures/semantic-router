@@ -13,6 +13,11 @@ func TestRaylineARCPolicySessionsValidation(t *testing.T) {
 			BaseURL: "https://policy.example.modal.direct", ModalKeyEnv: "KEY", ModalSecretEnv: "SECRET", Sessions: sessions,
 		}
 	}
+	timed := func(sessions RaylineARCPolicySessionsConfig) RaylineARCPolicyServiceConfig {
+		cfg := keyed(sessions)
+		cfg.TotalTimeoutSeconds = 60
+		return cfg
+	}
 	for _, tc := range []struct {
 		name string
 		cfg  RaylineARCPolicyServiceConfig
@@ -33,6 +38,14 @@ func TestRaylineARCPolicySessionsValidation(t *testing.T) {
 		{"caller budget without enabled", keyed(RaylineARCPolicySessionsConfig{MaxNewSessionsPerCaller: 20}), "require sessions.enabled"},
 		{"negative caller budget", keyed(RaylineARCPolicySessionsConfig{Enabled: true, MaxNewSessionsPerCaller: -1}), "max_new_sessions_per_caller"},
 		{"negative idle", keyed(RaylineARCPolicySessionsConfig{Enabled: true, IdleTimeoutSeconds: -1}), "idle_timeout_seconds"},
+		{"stall timeouts", timed(RaylineARCPolicySessionsConfig{Enabled: true, StallBodyWriteTimeoutSeconds: 8, StallFirstByteTimeoutSeconds: 30}), ""},
+		{"stall timeout without enabled", timed(RaylineARCPolicySessionsConfig{StallBodyWriteTimeoutSeconds: 8}), "require sessions.enabled"},
+		{"body write stall past the total", timed(RaylineARCPolicySessionsConfig{Enabled: true, StallBodyWriteTimeoutSeconds: 61}), "stall_body_write_timeout_seconds"},
+		{"negative first-byte stall", timed(RaylineARCPolicySessionsConfig{Enabled: true, StallFirstByteTimeoutSeconds: -1}), "stall_first_byte_timeout_seconds"},
+		{"first-byte stall past the total", timed(RaylineARCPolicySessionsConfig{Enabled: true, StallFirstByteTimeoutSeconds: 61}), "stall_first_byte_timeout_seconds"},
+		{"delta first-byte stall", timed(RaylineARCPolicySessionsConfig{Enabled: true, StallFirstByteDeltaTimeoutSeconds: 10}), ""},
+		{"delta first-byte stall past the total", timed(RaylineARCPolicySessionsConfig{Enabled: true, StallFirstByteDeltaTimeoutSeconds: 61}), "stall_first_byte_delta_timeout_seconds"},
+		{"delta first-byte stall without enabled", timed(RaylineARCPolicySessionsConfig{StallFirstByteDeltaTimeoutSeconds: 10}), "require sessions.enabled"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := tc.cfg
