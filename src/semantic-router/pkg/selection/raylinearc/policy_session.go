@@ -515,6 +515,12 @@ type PolicySessionBinding struct {
 	// onStall, when set, receives each stalled decide once its outcome is
 	// known (OnStall).
 	onStall func(PolicyStallEvent)
+	// recovery, once a stall has moved the turn, is the client and deadline
+	// every later decide of the turn uses (a delta re-sent in full, a busy
+	// retry): a connection of its own, and the stalled attempt's budget,
+	// not a new one.
+	recovery         *PolicyServiceClient
+	recoveryDeadline time.Time
 	// stalled holds, by token, the stall each session of the turn was cut
 	// on: such a session may still receive that body and advance, so no
 	// later call of the turn is sent to it; it fails on that stall instead.
@@ -655,9 +661,11 @@ func (binding *PolicySessionBinding) recoverStall(
 		return nil, stallErr
 	}
 	stalled.Retried = true
-	client, release := binding.backend.client.withFreshConnection()
-	defer release()
-	response, err := binding.decideWith(retryCtx, client, request)
+	// The fresh client dials per call and keeps no connection, so it needs
+	// no release when the turn ends.
+	binding.recovery, _ = binding.backend.client.withFreshConnection()
+	binding.recoveryDeadline = deadline
+	response, err := binding.decideWith(retryCtx, binding.recovery, request)
 	if err == nil && staleOwner(request, response) || policySessionUnrecognised(err) {
 		// As after any move: a replacement that answered stale or
 		// unrecognised is this turn's, and the turn fails, so it is ended.
@@ -715,6 +723,11 @@ func (binding *PolicySessionBinding) decide(
 	ctx context.Context,
 	request PolicyDecisionRequest,
 ) (*PolicyDecisionResponse, error) {
+	if binding.recovery != nil {
+		ctx, cancel := context.WithDeadline(ctx, binding.recoveryDeadline)
+		defer cancel()
+		return binding.decideWith(ctx, binding.recovery, request)
+	}
 	return binding.decideWith(ctx, binding.backend.client, request)
 }
 
