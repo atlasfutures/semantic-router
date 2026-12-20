@@ -569,10 +569,12 @@ class RaylineARCPolicySessionsConfig(BaseModel):
     # 0 selects 900 s (the episode idle TTL) and 10 s in the Go loader.
     idle_timeout_seconds: int = Field(default=0, ge=0, le=86400)
     start_timeout_seconds: int = Field(default=0, ge=0, le=60)
-    # Per-attempt decide stall bounds; 0 selects 8 s and 30 s in the Go
-    # loader, which also caps each at total_timeout_seconds.
+    # Per-attempt decide stall bounds; 0 selects 8 s, 25 s (full decide) and
+    # 10 s (delta decide) in the Go loader, which caps each at
+    # total_timeout_seconds.
     stall_body_write_timeout_seconds: int = Field(default=0, ge=0, le=900)
     stall_first_byte_timeout_seconds: int = Field(default=0, ge=0, le=900)
+    stall_first_byte_delta_timeout_seconds: int = Field(default=0, ge=0, le=900)
 
     @model_validator(mode="after")
     def _settings_need_enabled(self):
@@ -581,6 +583,7 @@ class RaylineARCPolicySessionsConfig(BaseModel):
             or self.start_timeout_seconds
             or self.stall_body_write_timeout_seconds
             or self.stall_first_byte_timeout_seconds
+            or self.stall_first_byte_delta_timeout_seconds
         ):
             raise ValueError("sessions settings require sessions.enabled")
         return self
@@ -706,6 +709,7 @@ class RaylineARCPolicyServiceConfig(BaseModel):
             for field in (
                 "stall_body_write_timeout_seconds",
                 "stall_first_byte_timeout_seconds",
+                "stall_first_byte_delta_timeout_seconds",
             ):
                 if getattr(self.sessions, field) > self.total_timeout_seconds:
                     raise ValueError(

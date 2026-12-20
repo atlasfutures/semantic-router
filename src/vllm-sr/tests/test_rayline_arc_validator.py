@@ -979,6 +979,14 @@ def test_rayline_arc_policy_service_sessions_mirror_the_go_loader():
             "total_timeout_seconds": 60,
         },
         {
+            "sessions": {
+                "enabled": True,
+                "stall_first_byte_delta_timeout_seconds": 61,
+            },
+            "total_timeout_seconds": 60,
+        },
+        {"sessions": {"stall_first_byte_delta_timeout_seconds": 10}},
+        {
             "sessions": {"enabled": True},
             "base_url": None,
             "replicas": replicas,

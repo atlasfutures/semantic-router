@@ -36,13 +36,17 @@ import (
 //
 // A sessioned decide is therefore watched in two phases, each with its own
 // deadline:
-//   - body write: from the moment the request has a connection until the
-//     transport has written the whole body. Under HTTP/2 flow control a body
-//     the far side is not taking blocks here.
-//   - first byte: from the written body until the first response byte. The
-//     service answers only once the decide is done, so this phase holds the
-//     decide's own work as well as any body the proxy holds back; its bound
-//     is the larger one.
+//   - first byte, the detector that matters: from the written body until the
+//     first response byte. A proxy takes a whole body at once (the client's
+//     write completes in milliseconds) and may still hand it to the container
+//     tens of seconds later, so a stall shows here. The service answers only
+//     once the decide is done, so the phase also holds the decide's own work,
+//     and its bound depends on the request: a delta decide extends a staged
+//     turn and encodes only the new messages, while a full decide may rebuild
+//     the whole conversation (about 3 s per 100k tokens).
+//   - body write, a cheap guard: from the moment the request has a connection
+//     until the transport has written the whole body. Under HTTP/2 flow
+//     control a body the far side is not taking blocks here.
 //
 // A stalled attempt is cut and fails closed. Its session may still receive
 // the body and advance, so it is never asked again: the binding moves the turn
@@ -58,12 +62,17 @@ const (
 	// DefaultPolicyStallBodyWriteTimeout bounds the body write. A decide's
 	// body is written in well under a second when the far side takes it.
 	DefaultPolicyStallBodyWriteTimeout = 8 * time.Second
-	// DefaultPolicyStallFirstByteTimeout bounds the wait for the answer once
-	// the body is written. It is set well above the slowest decide's own
-	// work (a full rebuild of the largest conversation), and low enough that
-	// a retry on a fresh session, which may need that rebuild too, fits in
-	// the rest of a 60 s budget.
-	DefaultPolicyStallFirstByteTimeout = 30 * time.Second
+	// DefaultPolicyStallFirstByteTimeout bounds the wait for the answer to a
+	// full decide once its body is written. It is set well above a full
+	// rebuild of the largest conversations served (about 10 s at 330k
+	// tokens), and low enough that a retry on a fresh session, which needs
+	// that rebuild too, fits in the rest of a 60 s budget.
+	DefaultPolicyStallFirstByteTimeout = 25 * time.Second
+	// DefaultPolicyStallFirstByteDeltaTimeout is the same bound for a delta
+	// decide (turn_delta), which encodes only the messages after its staged
+	// turn: well under a second when served. A delta the service cannot
+	// extend is refused at once (session_mismatch), not rebuilt.
+	DefaultPolicyStallFirstByteDeltaTimeout = 10 * time.Second
 	// policyStallRetryMinBudget is the least time a stall retry must have
 	// left: a session start and a decide. With less, the turn fails closed
 	// on the stall rather than send a decide that cannot finish.
@@ -86,6 +95,17 @@ const (
 type policyStallLimits struct {
 	bodyWrite time.Duration
 	firstByte time.Duration
+	// firstByteDelta replaces firstByte for a delta decide (forRequest).
+	firstByteDelta time.Duration
+}
+
+// forRequest is the limits one decide is watched with: a delta decide's
+// first byte is bounded by firstByteDelta when set.
+func (limits policyStallLimits) forRequest(request PolicyDecisionRequest) policyStallLimits {
+	if request.TurnDelta != nil && limits.firstByteDelta > 0 {
+		limits.firstByte = limits.firstByteDelta
+	}
+	return limits
 }
 
 func (limits policyStallLimits) watched() bool {

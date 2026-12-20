@@ -434,6 +434,8 @@ func createRaylineARCPolicySelector(
 			// Zero selects the client's defaults (policy_stall.go).
 			StallBodyWriteTimeout: time.Duration(policy.Sessions.StallBodyWriteTimeoutSeconds) * time.Second,
 			StallFirstByteTimeout: time.Duration(policy.Sessions.StallFirstByteTimeoutSeconds) * time.Second,
+			StallFirstByteDeltaTimeout: time.Duration(
+				policy.Sessions.StallFirstByteDeltaTimeoutSeconds) * time.Second,
 		}); sessionsErr != nil {
 			return unavailable("policy_service_sessions")
 		}

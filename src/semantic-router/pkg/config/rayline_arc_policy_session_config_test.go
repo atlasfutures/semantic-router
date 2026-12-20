@@ -40,6 +40,9 @@ func TestRaylineARCPolicySessionsValidation(t *testing.T) {
 		{"body write stall past the total", timed(RaylineARCPolicySessionsConfig{Enabled: true, StallBodyWriteTimeoutSeconds: 61}), "stall_body_write_timeout_seconds"},
 		{"negative first-byte stall", timed(RaylineARCPolicySessionsConfig{Enabled: true, StallFirstByteTimeoutSeconds: -1}), "stall_first_byte_timeout_seconds"},
 		{"first-byte stall past the total", timed(RaylineARCPolicySessionsConfig{Enabled: true, StallFirstByteTimeoutSeconds: 61}), "stall_first_byte_timeout_seconds"},
+		{"delta first-byte stall", timed(RaylineARCPolicySessionsConfig{Enabled: true, StallFirstByteDeltaTimeoutSeconds: 10}), ""},
+		{"delta first-byte stall past the total", timed(RaylineARCPolicySessionsConfig{Enabled: true, StallFirstByteDeltaTimeoutSeconds: 61}), "stall_first_byte_delta_timeout_seconds"},
+		{"delta first-byte stall without enabled", timed(RaylineARCPolicySessionsConfig{StallFirstByteDeltaTimeoutSeconds: 10}), "require sessions.enabled"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := tc.cfg
