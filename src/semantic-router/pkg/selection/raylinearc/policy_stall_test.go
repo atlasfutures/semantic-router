@@ -25,6 +25,7 @@ const (
 	stallHold      // reads the body, then holds the answer for hold
 	stallFirstByte // reads the body, then never answers
 	stallGone      // answers Modal's 502 for a container that is gone
+	stallMismatch  // refuses a delta (session_mismatch), holds a full decide for hold
 )
 
 // stallModalServer is a sessioned Modal Server over HTTP/2 whose containers
@@ -123,6 +124,17 @@ func (fake *stallModalServer) serve(w http.ResponseWriter, r *http.Request) {
 	switch behaviour {
 	case stallGone:
 		w.WriteHeader(http.StatusBadGateway)
+		return
+	case stallMismatch:
+		payload, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(payload), `"turn_delta"`) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"unsupported_request","detail":{"reason":"session_mismatch"}}`))
+			return
+		}
+		if wait(hold) {
+			_, _ = w.Write(fake.body)
+		}
 		return
 	case stallBody:
 		wait(time.Hour)
@@ -738,5 +750,75 @@ func TestPolicyStallHeldAnswerAfterAnImmediateWrite(t *testing.T) {
 	}
 	if response.HTTPTiming.WroteMillis > 100 || response.HTTPTiming.FirstByteMillis < 1400 {
 		t.Fatalf("timing %+v: want an immediate write and a held answer", response.HTTPTiming)
+	}
+}
+
+// The cut sets its cause before anything else can end the attempt: an
+// answer whose exchange ends (stop) while the cut is under way still fails
+// as the stall.
+func TestPolicyStallCauseIsSetBeforeTheAttemptCanEnd(t *testing.T) {
+	ctx, watch := watchPolicyStall(context.Background(), policyStallLimits{firstByte: time.Hour}, 1)
+	stopped := make(chan *PolicyStallEvent, 1)
+	watch.testCutting = func() {
+		// The exchange ends just now, as an answer racing the cut would.
+		go func() { stopped <- watch.stop() }()
+		time.Sleep(20 * time.Millisecond)
+	}
+	watch.arm(PolicyStallPhaseFirstByte, time.Hour)
+	watch.cut(PolicyStallPhaseFirstByte, watch.generation)
+	stalled := <-stopped
+	var cut *errPolicyStall
+	if stalled == nil || !errors.As(context.Cause(ctx), &cut) {
+		t.Fatalf("stall %+v cause %v: the ending exchange hid the cut", stalled, context.Cause(ctx))
+	}
+	// A caller that cancelled first keeps its cause: no stall is recorded.
+	parent, cancel := context.WithCancel(context.Background())
+	_, watch = watchPolicyStall(parent, policyStallLimits{firstByte: time.Hour}, 1)
+	watch.arm(PolicyStallPhaseFirstByte, time.Hour)
+	cancel()
+	watch.cut(PolicyStallPhaseFirstByte, watch.generation)
+	if stalled := watch.stop(); stalled != nil {
+		t.Fatalf("a cut after the caller left recorded a stall: %+v", stalled)
+	}
+}
+
+// A stalled delta retried on a fresh session that holds no staged turn is
+// refused (session_mismatch), and the caller re-sends it in full. That
+// re-send stays within the stalled attempt's budget and on a connection of
+// its own: it does not start a new total timeout.
+func TestPolicyStallDeltaFallbackKeepsTheBudget(t *testing.T) {
+	fake := newStallModalServer(t, 2)
+	total := 3 * time.Second
+	limits := policyStallLimits{bodyWrite: 300 * time.Millisecond, firstByte: 2900 * time.Millisecond, firstByteDelta: 500 * time.Millisecond}
+	backend := stallBackend(t, fake, limits, total)
+	persisted := stallPersisted(t, fake, backend)
+	old := fake.containerOf(persisted)
+	fake.set(old, stallFirstByte)
+	fake.set(1-old, stallMismatch)
+	fake.mu.Lock()
+	fake.hold = time.Minute
+	fake.mu.Unlock()
+	_, _, conns, _ := fake.counts()
+
+	began := time.Now()
+	turn, events, _, err := stallTurn(t, backend, &persisted, deltaDecisionRequest(t))
+	var failure *PolicyServiceError
+	if !errors.As(err, &failure) || failure.Class != PolicySessionMismatchClass {
+		t.Fatalf("err = %v, want the retry's session_mismatch", err)
+	}
+	if len(events) != 1 || events[0].Outcome != PolicyStallRetryFailed || events[0].RetryClass != PolicySessionMismatchClass {
+		t.Fatalf("stall events %+v", events)
+	}
+	// The caller's fallback: the turn in full, on the turn's new session.
+	_, err = turn.Decide(context.Background(), sessionDecisionRequest(t))
+	elapsed := time.Since(began)
+	if !errors.As(err, &failure) || failure.Class != "timeout" {
+		t.Fatalf("err = %v, want the budget's timeout", err)
+	}
+	if elapsed > total+200*time.Millisecond {
+		t.Fatalf("the turn took %s: the full re-send outlived the stalled attempt's %s budget", elapsed, total)
+	}
+	if _, _, after, _ := fake.counts(); after != conns+2 {
+		t.Fatalf("connections %d -> %d: want one of its own for the retry and one for the re-send", conns, after)
 	}
 }

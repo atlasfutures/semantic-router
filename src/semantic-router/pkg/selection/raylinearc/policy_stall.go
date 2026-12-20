@@ -142,8 +142,12 @@ type PolicyStallEvent struct {
 // the body is written, and disarms on the first response byte.
 type policyStallWatch struct {
 	limits policyStallLimits
+	ctx    context.Context
 	cancel context.CancelCauseFunc
 	start  time.Time
+	// testCutting, when set, runs inside cut between recording the stall and
+	// cancelling with its cause (tests only).
+	testCutting func()
 
 	mu      sync.Mutex
 	timer   *time.Timer
@@ -168,7 +172,7 @@ func watchPolicyStall(
 ) (context.Context, *policyStallWatch) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	watch := &policyStallWatch{
-		limits: limits, cancel: cancel, start: time.Now(), sent: &atomic.Int64{}, total: bodyBytes,
+		limits: limits, ctx: ctx, cancel: cancel, start: time.Now(), sent: &atomic.Int64{}, total: bodyBytes,
 	}
 	trace := &httptrace.ClientTrace{
 		GotConn: func(httptrace.GotConnInfo) {
@@ -221,14 +225,24 @@ func (watch *policyStallWatch) cut(phase string, generation uint64) {
 		watch.mu.Unlock()
 		return
 	}
-	watch.stalled = &PolicyStallEvent{
+	defer watch.mu.Unlock()
+	stalled := &PolicyStallEvent{
 		Phase:         phase,
 		ElapsedMillis: sinceMillis(watch.start, time.Now()),
 		BodyBytes:     watch.total,
 		SentBytes:     watch.sent.Load(),
 	}
-	watch.mu.Unlock()
+	if watch.testCutting != nil {
+		watch.testCutting()
+	}
+	// The cause is set under the lock, so stop (which takes it) never
+	// cancels first and hides the stall. A caller that cancelled first keeps
+	// its cause, and then there is no stall: the attempt ended on the caller.
 	watch.cancel(&errPolicyStall{phase: phase})
+	var cut *errPolicyStall
+	if errors.As(context.Cause(watch.ctx), &cut) {
+		watch.stalled = stalled
+	}
 }
 
 // stop disarms the watch once the exchange is over and reports its stall,
