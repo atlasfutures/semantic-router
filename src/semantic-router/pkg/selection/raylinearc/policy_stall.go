@@ -42,8 +42,12 @@ import (
 //     tens of seconds later, so a stall shows here. The service answers only
 //     once the decide is done, so the phase also holds the decide's own work,
 //     and its bound depends on the request: a delta decide extends a staged
-//     turn and encodes only the new messages, while a full decide may rebuild
-//     the whole conversation (about 3 s per 100k tokens).
+//     turn and encodes only the new messages, while a full decide rebuilds
+//     the whole conversation, which takes longer the larger it is. A delta
+//     decide can rebuild from its first token too (its staged turn was
+//     evicted, or the turn moved), and its small body says nothing of that.
+//     Every decide's bound therefore grows with the size of the episode's
+//     full context (firstByteFor).
 //   - body write, a cheap guard: from the moment the request has a connection
 //     until the transport has written the whole body. Under HTTP/2 flow
 //     control a body the far side is not taking blocks here.
@@ -63,16 +67,31 @@ const (
 	// body is written in well under a second when the far side takes it.
 	DefaultPolicyStallBodyWriteTimeout = 8 * time.Second
 	// DefaultPolicyStallFirstByteTimeout bounds the wait for the answer to a
-	// full decide once its body is written. It is set well above a full
-	// rebuild of the largest conversations served (about 10 s at 330k
-	// tokens), and low enough that a retry on a fresh session, which needs
-	// that rebuild too, fits in the rest of a 60 s budget.
+	// full decide once its body is written, for a context up to 1 MB (larger
+	// ones scale, policyStallFirstBytePerMB). It is set well above a full
+	// rebuild at that size (about 10 s at 330k tokens), and low enough that
+	// a retry on a fresh session, which needs that rebuild too, fits in the
+	// rest of a 60 s budget.
 	DefaultPolicyStallFirstByteTimeout = 25 * time.Second
 	// DefaultPolicyStallFirstByteDeltaTimeout is the same bound for a delta
 	// decide (turn_delta), which encodes only the messages after its staged
 	// turn: well under a second when served. A delta the service cannot
 	// extend is refused at once (session_mismatch), not rebuilt.
 	DefaultPolicyStallFirstByteDeltaTimeout = 10 * time.Second
+	// policyStallFirstBytePerMB scales a decide's first-byte bound with the
+	// size of the episode's full context (the client request in full, for a
+	// delta decide too): the configured bound (full or delta) covers the
+	// first MB (10^6 bytes, policyStallFirstByteFlatBytes), and each MB past
+	// it adds perMB. A conversation takes about 0.4 to 0.5 MB per 100k
+	// tokens. Measured full rebuilds, on full and on delta decides alike:
+	// 341k and 349k tokens in 11.3 and 12.5 s, 622k in 31 s (a delta
+	// decide), a 736k-token create in 43 s. At 25 s per MB a 340k context
+	// (about 1.4 to 1.7 MB) gets 20 to 27.5 s as a delta decide and 35 to
+	// 42.5 s in full, and a 740k one (about 3 to 3.7 MB) 60 s or more either
+	// way, which is the whole of a 60 s total. Images add bytes without
+	// tokens, which only adds time.
+	policyStallFirstBytePerMB     = 25 * time.Second
+	policyStallFirstByteFlatBytes = 1_000_000
 	// policyStallRetryMinBudget is the least time a stall retry must have
 	// left: a session start and a decide. With less, the turn fails closed
 	// on the stall rather than send a decide that cannot finish.
@@ -97,15 +116,48 @@ type policyStallLimits struct {
 	firstByte time.Duration
 	// firstByteDelta replaces firstByte for a delta decide (forRequest).
 	firstByteDelta time.Duration
+	// firstBytePerMB, when set, raises the first-byte bound with the size of
+	// the episode's full context (firstByteFor). Zero keeps the flat bound.
+	firstBytePerMB time.Duration
+	// contextBytes is the episode's full context size a decide declared
+	// (PolicyDecisionRequest.ContextBytes; forRequest).
+	contextBytes int64
 }
 
 // forRequest is the limits one decide is watched with: a delta decide's
-// first byte is bounded by firstByteDelta when set.
+// first byte is based on firstByteDelta when set, and either kind scales on
+// the episode's full context. A delta refused and re-sent in full is a full
+// decide; the retry on a new session sends the same request, and so gets
+// the same bound.
 func (limits policyStallLimits) forRequest(request PolicyDecisionRequest) policyStallLimits {
 	if request.TurnDelta != nil && limits.firstByteDelta > 0 {
 		limits.firstByte = limits.firstByteDelta
 	}
+	limits.contextBytes = request.ContextBytes
 	return limits
+}
+
+// firstByteFor is the first-byte bound of a decide whose body is bodyBytes,
+// armed with remaining left before the attempt's own deadline (no deadline:
+// remaining <= 0): the configured bound, plus firstBytePerMB for each MB of
+// the episode's full context past the first. That context is the larger of
+// the body and the size the request declared (a delta decide's body holds
+// only its new messages). A scaled bound that reaches the deadline arms
+// nothing: the attempt is then bounded by its total timeout alone (a
+// context that large is rare, and a retry would have no time to repeat it
+// anyway).
+func (limits policyStallLimits) firstByteFor(bodyBytes int64, remaining time.Duration) time.Duration {
+	bound := limits.firstByte
+	size := max(bodyBytes, limits.contextBytes)
+	if limits.firstByte <= 0 || limits.firstBytePerMB <= 0 || size <= policyStallFirstByteFlatBytes {
+		return bound
+	}
+	extra := float64(size-policyStallFirstByteFlatBytes) / 1e6
+	scaled := bound + time.Duration(float64(limits.firstBytePerMB)*extra)
+	if remaining > 0 && scaled >= remaining {
+		return 0
+	}
+	return scaled
 }
 
 func (limits policyStallLimits) watched() bool {
@@ -179,7 +231,11 @@ func watchPolicyStall(
 			watch.arm(PolicyStallPhaseBodyWrite, limits.bodyWrite)
 		},
 		WroteRequest: func(httptrace.WroteRequestInfo) {
-			watch.arm(PolicyStallPhaseFirstByte, limits.firstByte)
+			var remaining time.Duration
+			if deadline, ok := ctx.Deadline(); ok {
+				remaining = max(time.Until(deadline), time.Nanosecond)
+			}
+			watch.arm(PolicyStallPhaseFirstByte, limits.firstByteFor(bodyBytes, remaining))
 		},
 		GotFirstResponseByte: func() { watch.answer() },
 	}
