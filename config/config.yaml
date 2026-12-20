@@ -2045,8 +2045,9 @@ recipes:
                 # 10 by default). Exclusive with replicas; needs the proxy key.
                 # A decide whose answer has not begun
                 # stall_first_byte_timeout_seconds (25; 10 for a delta decide,
-                # stall_first_byte_delta_timeout_seconds) after its body was
-                # written, or whose body write overruns
+                # stall_first_byte_delta_timeout_seconds; either plus 25 per
+                # MB of the episode's full context past the first) after its
+                # body was written, or whose body write overruns
                 # stall_body_write_timeout_seconds (8), is cut and sent once
                 # more on a new session.
                 sessions: {}

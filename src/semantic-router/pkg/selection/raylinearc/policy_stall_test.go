@@ -208,6 +208,9 @@ func stallBackend(t *testing.T, fake *stallModalServer, limits policyStallLimits
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A test opts in to the size-scaled first-byte bound through limits;
+	// otherwise its bound is flat, whatever the body.
+	backend.stall.firstBytePerMB = limits.firstBytePerMB
 	return backend
 }
 
@@ -820,5 +823,194 @@ func TestPolicyStallDeltaFallbackKeepsTheBudget(t *testing.T) {
 	}
 	if _, _, after, _ := fake.counts(); after != conns+2 {
 		t.Fatalf("connections %d -> %d: want one of its own for the retry and one for the re-send", conns, after)
+	}
+}
+
+// sizedDecisionRequest is a full decide whose body is about size bytes.
+func sizedDecisionRequest(t *testing.T, size int) PolicyDecisionRequest {
+	t.Helper()
+	request := sessionDecisionRequest(t)
+	request.Request.Messages = json.RawMessage(`[{"role":"user","content":"` + strings.Repeat("x", size) + `"}]`)
+	return request
+}
+
+// contextDeltaRequest is a delta decide (a small body) on an episode whose
+// full context is contextBytes.
+func contextDeltaRequest(t *testing.T, contextBytes int64) PolicyDecisionRequest {
+	t.Helper()
+	request := deltaDecisionRequest(t)
+	request.ContextBytes = contextBytes
+	return request
+}
+
+// The production stall limits, with every duration a twentieth of its own:
+// first-byte bounds of 1.25 s (full, 25 s) and 0.5 s (delta, 10 s), 1.25 s
+// per MB of context past the first (25 s).
+var scaledStallLimits = policyStallLimits{
+	bodyWrite: time.Second, firstByte: 1250 * time.Millisecond, firstByteDelta: 500 * time.Millisecond,
+	firstBytePerMB: 1250 * time.Millisecond,
+}
+
+// Every decide's first-byte bound grows with the episode's full context: a
+// full decide's body is that context, a delta decide declares it. A bound
+// that reaches the attempt's deadline is left to it.
+func TestPolicyStallFirstByteScalesWithTheContext(t *testing.T) {
+	limits := policyStallLimits{
+		bodyWrite: DefaultPolicyStallBodyWriteTimeout, firstByte: DefaultPolicyStallFirstByteTimeout,
+		firstByteDelta: DefaultPolicyStallFirstByteDeltaTimeout, firstBytePerMB: policyStallFirstBytePerMB,
+	}
+	full := limits.forRequest(sessionDecisionRequest(t))
+	delta := func(contextBytes int64) policyStallLimits {
+		return limits.forRequest(contextDeltaRequest(t, contextBytes))
+	}
+	for _, tc := range []struct {
+		name      string
+		limits    policyStallLimits
+		body      int64
+		remaining time.Duration
+		want      time.Duration
+	}{
+		{"small full decide keeps the flat bound", full, 100_000, time.Minute, 25 * time.Second},
+		{"1 MB full decide meets the flat bound", full, 1_000_000, time.Minute, 25 * time.Second},
+		{"340k-token full decide (1.4 MB)", full, 1_400_000, time.Minute, 35 * time.Second},
+		{"2 MB full decide", full, 2_000_000, time.Minute, 50 * time.Second},
+		{"740k-token full decide is left to the total", full, 3_000_000, time.Minute, 0},
+		{"no deadline", full, 3_000_000, 0, 75 * time.Second},
+		{"small delta context keeps the delta bound", delta(500_000), 4_000, time.Minute, 10 * time.Second},
+		{"undeclared delta context is its body", delta(0), 4_000, time.Minute, 10 * time.Second},
+		{"340k-token delta context (1.4 MB)", delta(1_400_000), 4_000, time.Minute, 20 * time.Second},
+		{"340k-token delta context (1.7 MB)", delta(1_700_000), 4_000, time.Minute, 27500 * time.Millisecond},
+		{"622k-token delta context (2.8 MB)", delta(2_800_000), 4_000, time.Minute, 55 * time.Second},
+		{"740k-token delta context (3 MB)", delta(3_000_000), 4_000, 2 * time.Minute, 60 * time.Second},
+		{"740k-token delta context is left to the total", delta(3_000_000), 4_000, time.Minute, 0},
+		{"a retry's shorter budget", full, 2_000_000, 35 * time.Second, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.limits.firstByteFor(tc.body, tc.remaining); got != tc.want {
+				t.Fatalf("firstByteFor(%d, %s) = %s, want %s", tc.body, tc.remaining, got, tc.want)
+			}
+		})
+	}
+	lower := full
+	lower.firstByte = 5 * time.Second
+	if lower.firstByteFor(900_000, time.Minute) != 5*time.Second || lower.firstByteFor(2_000_000, time.Minute) != 30*time.Second {
+		t.Fatal("a lower configured bound does not cover the first MB and scale from there")
+	}
+	client := PolicyClientRequest{
+		System: json.RawMessage(`"sys"`), Tools: json.RawMessage(`[]`), Messages: json.RawMessage(`[{"a":1}]`),
+	}
+	if got := client.ContextBytes(); got != int64(len(`"sys"`)+len(`[]`)+len(`[{"a":1}]`)) {
+		t.Fatalf("chat context bytes %d", got)
+	}
+	instructions := "be brief"
+	responses := PolicyClientRequest{Input: []json.RawMessage{json.RawMessage(`{"x":1}`)}, Instructions: &instructions}
+	if got := responses.ContextBytes(); got != int64(len(`{"x":1}`)+len(instructions)) {
+		t.Fatalf("responses context bytes %d", got)
+	}
+	backend, err := NewPolicySessionBackend(NewPolicyServiceClient(PolicyServiceConfig{
+		BaseURL: "https://policy.example", ModalKey: fakeModalKey, ModalSecret: fakeModalSecret, TotalTimeout: time.Minute,
+	}), PolicySessionConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if backend.stall.firstBytePerMB != policyStallFirstBytePerMB {
+		t.Fatalf("a backend does not scale by default: %+v", backend.stall)
+	}
+}
+
+// The context size is never sent: a delta decide's body is as it was.
+func TestPolicyStallContextBytesStayOffTheWire(t *testing.T) {
+	request := deltaDecisionRequest(t)
+	plain, err := EncodePolicyDecisionRequest(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.ContextBytes = 3_000_000
+	declared, err := EncodePolicyDecisionRequest(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(plain, declared) {
+		t.Fatal("ContextBytes changed the decide body")
+	}
+}
+
+// A large decide that is slow but working is not cut (production limits,
+// scaled 1:20). A 4 MB create answered after 30 s of a 60 s total is bounded
+// by the total alone; a 2 MB one is watched at its scaled 50 s, past the flat
+// 25 s, and answers at 30 s. A delta decide on a 340k-token context (1.4 MB)
+// that rebuilds and answers after 15 s is watched at 20 s, not 10.
+func TestPolicyStallLargeContextDecideIsNotCut(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		request func(*testing.T) PolicyDecisionRequest
+		hold    time.Duration
+	}{
+		{"4 MB full", func(t *testing.T) PolicyDecisionRequest { return sizedDecisionRequest(t, 4_000_000) }, 1500 * time.Millisecond},
+		{"2 MB full", func(t *testing.T) PolicyDecisionRequest { return sizedDecisionRequest(t, 2_000_000) }, 1500 * time.Millisecond},
+		{"delta on a 1.4 MB context", func(t *testing.T) PolicyDecisionRequest { return contextDeltaRequest(t, 1_400_000) }, 750 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newStallModalServer(t, 2)
+			backend := stallBackend(t, fake, scaledStallLimits, 3*time.Second)
+			persisted := stallPersisted(t, fake, backend)
+			fake.set(fake.containerOf(persisted), stallHold)
+			fake.mu.Lock()
+			fake.hold = tc.hold
+			fake.mu.Unlock()
+
+			turn, events, response, err := stallTurn(t, backend, &persisted, tc.request(t))
+			if err != nil || response == nil {
+				t.Fatalf("a slow large decide failed: %v (events %+v)", err, events)
+			}
+			if _, changed := turn.Session(); changed || len(events) != 0 {
+				t.Fatalf("a slow large decide moved the turn (events %+v)", events)
+			}
+			if response.HTTPTiming == nil || response.HTTPTiming.FirstByteMillis < float64(tc.hold.Milliseconds()) {
+				t.Fatalf("timing %+v: the decide was not held", response.HTTPTiming)
+			}
+		})
+	}
+}
+
+// Scaling does not hide a stall (production limits, scaled 1:20): a delta
+// decide on a small context held for 12 s is cut at its 10 s bound, a small
+// full decide at 25 s, both recovered on a fresh session; a stalled 2 MB
+// full decide is cut at its scaled 50 s, too late for a retry.
+func TestPolicyStallScaledBoundStillCuts(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		request  func(*testing.T) PolicyDecisionRequest
+		total    time.Duration
+		low      float64
+		high     float64
+		outcome  string
+		behavior int
+	}{
+		{"small delta held 12 s", func(t *testing.T) PolicyDecisionRequest { return contextDeltaRequest(t, 200_000) },
+			5 * time.Second, 450, 600, PolicyStallRecovered, stallHold},
+		{"small full", func(t *testing.T) PolicyDecisionRequest { return sessionDecisionRequest(t) },
+			5 * time.Second, 1200, 1800, PolicyStallRecovered, stallFirstByte},
+		{"2 MB full", func(t *testing.T) PolicyDecisionRequest { return sizedDecisionRequest(t, 2_000_000) },
+			4 * time.Second, 2450, 3200, PolicyStallFailedClosed, stallFirstByte},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newStallModalServer(t, 2)
+			backend := stallBackend(t, fake, scaledStallLimits, tc.total)
+			persisted := stallPersisted(t, fake, backend)
+			fake.set(fake.containerOf(persisted), tc.behavior)
+			fake.mu.Lock()
+			fake.hold = 600 * time.Millisecond
+			fake.mu.Unlock()
+
+			_, events, _, err := stallTurn(t, backend, &persisted, tc.request(t))
+			if (tc.outcome == PolicyStallRecovered) != (err == nil) {
+				t.Fatalf("outcome %s, err %v", tc.outcome, err)
+			}
+			if len(events) != 1 || events[0].Phase != PolicyStallPhaseFirstByte || events[0].Outcome != tc.outcome ||
+				events[0].ElapsedMillis < tc.low || events[0].ElapsedMillis > tc.high {
+				t.Fatalf("stall events %+v, want one %s cut in [%.0f, %.0f] ms", events, tc.outcome, tc.low, tc.high)
+			}
+		})
 	}
 }
