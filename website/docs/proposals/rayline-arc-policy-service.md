@@ -621,7 +621,13 @@ session. It is exclusive with `replicas` and needs `modal_key_env` and
   (`sessions.stall_first_byte_timeout_seconds`, 25 by default, for a full
   decide; `sessions.stall_first_byte_delta_timeout_seconds`, 10 by default,
   for a delta decide). 0 selects the default; each is at most
-  `total_timeout_seconds`. A stalled attempt is cut and fails closed. Its
+  `total_timeout_seconds`. A full decide's first-byte bound covers its body's
+  first MB and grows by 15 s for each MB past it (a full rebuild takes up to
+  about 15 s per MB of conversation), so a 3 MB create gets 55 s at the
+  default; a bound that reaches the attempt's total timeout leaves the attempt
+  to that timeout alone. A delta decide refused and re-sent in full is a full
+  decide, and the retry on a new session is watched the same way. A stalled
+  attempt is cut and fails closed. Its
   session may still receive the body, so it is treated as suspect: the turn
   makes no further call on it. If the turn has not moved yet and at least 2 s
   of the first attempt's total timeout remain, the turn moves (its one move)

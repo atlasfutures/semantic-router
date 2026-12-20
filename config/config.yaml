@@ -2044,7 +2044,8 @@ recipes:
                 # Modal session (idle_timeout_seconds 900, start_timeout_seconds
                 # 10 by default). Exclusive with replicas; needs the proxy key.
                 # A decide whose answer has not begun
-                # stall_first_byte_timeout_seconds (25; 10 for a delta decide,
+                # stall_first_byte_timeout_seconds (25, plus 15 per MB of body
+                # past the first; 10 for a delta decide,
                 # stall_first_byte_delta_timeout_seconds) after its body was
                 # written, or whose body write overruns
                 # stall_body_write_timeout_seconds (8), is cut and sent once

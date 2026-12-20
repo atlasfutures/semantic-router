@@ -208,6 +208,9 @@ func stallBackend(t *testing.T, fake *stallModalServer, limits policyStallLimits
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A test opts in to the size-scaled first-byte bound through limits;
+	// otherwise its bound is flat, whatever the body.
+	backend.stall.firstBytePerMB = limits.firstBytePerMB
 	return backend
 }
 
@@ -820,5 +823,138 @@ func TestPolicyStallDeltaFallbackKeepsTheBudget(t *testing.T) {
 	}
 	if _, _, after, _ := fake.counts(); after != conns+2 {
 		t.Fatalf("connections %d -> %d: want one of its own for the retry and one for the re-send", conns, after)
+	}
+}
+
+// sizedDecisionRequest is a full decide whose body is about size bytes.
+func sizedDecisionRequest(t *testing.T, size int) PolicyDecisionRequest {
+	t.Helper()
+	request := sessionDecisionRequest(t)
+	request.Request.Messages = json.RawMessage(`[{"role":"user","content":"` + strings.Repeat("x", size) + `"}]`)
+	return request
+}
+
+// The production stall limits, with every duration a twentieth of its own:
+// a 1.25 s first-byte bound (25 s) and 0.75 s per MB past the first (15 s),
+// in a 3 s total (60 s).
+var scaledStallLimits = policyStallLimits{
+	bodyWrite: time.Second, firstByte: 1250 * time.Millisecond, firstByteDelta: 500 * time.Millisecond,
+	firstBytePerMB: 750 * time.Millisecond,
+}
+
+// A full decide's first-byte bound grows with its body, delta decides keep
+// theirs, and a bound that reaches the attempt's deadline is left to it.
+func TestPolicyStallFirstByteScalesWithTheBody(t *testing.T) {
+	limits := policyStallLimits{
+		bodyWrite: DefaultPolicyStallBodyWriteTimeout, firstByte: DefaultPolicyStallFirstByteTimeout,
+		firstByteDelta: DefaultPolicyStallFirstByteDeltaTimeout,
+		firstBytePerMB: policyStallFirstBytePerMB,
+	}
+	for _, tc := range []struct {
+		name      string
+		body      int64
+		remaining time.Duration
+		want      time.Duration
+	}{
+		{"small body keeps the flat bound", 100_000, 60 * time.Second, 25 * time.Second},
+		{"1 MB meets the flat bound", 1_000_000, 60 * time.Second, 25 * time.Second},
+		{"2 MB", 2_000_000, 60 * time.Second, 40 * time.Second},
+		{"3 MB", 3_000_000, 60 * time.Second, 55 * time.Second},
+		{"no deadline", 4_000_000, 0, 70 * time.Second},
+		{"4 MB past the total is left to it", 4_000_000, 59 * time.Second, 0},
+		{"a retry's shorter budget", 2_000_000, 35 * time.Second, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := limits.firstByteFor(tc.body, tc.remaining); got != tc.want {
+				t.Fatalf("firstByteFor(%d, %s) = %s, want %s", tc.body, tc.remaining, got, tc.want)
+			}
+		})
+	}
+	lower := limits
+	lower.firstByte = 5 * time.Second
+	if lower.firstByteFor(900_000, time.Minute) != 5*time.Second || lower.firstByteFor(2_000_000, time.Minute) != 20*time.Second {
+		t.Fatal("a lower configured bound does not cover the first MB and scale from there")
+	}
+	full := limits.forRequest(sessionDecisionRequest(t))
+	if full.firstByteFor(3_000_000, 60*time.Second) != 55*time.Second {
+		t.Fatal("a full decide is not scaled")
+	}
+	delta := limits.forRequest(deltaDecisionRequest(t))
+	if got := delta.firstByteFor(3_000_000, 60*time.Second); got != DefaultPolicyStallFirstByteDeltaTimeout {
+		t.Fatalf("a delta decide's bound is %s, want the flat %s", got, DefaultPolicyStallFirstByteDeltaTimeout)
+	}
+	backend, err := NewPolicySessionBackend(NewPolicyServiceClient(PolicyServiceConfig{
+		BaseURL: "https://policy.example", ModalKey: fakeModalKey, ModalSecret: fakeModalSecret, TotalTimeout: time.Minute,
+	}), PolicySessionConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if backend.stall.firstBytePerMB != policyStallFirstBytePerMB {
+		t.Fatalf("a backend does not scale by default: %+v", backend.stall)
+	}
+}
+
+// A large full decide that is slow but working is not cut: on the scaled
+// production limits, a 4 MB create answered after 30 s of a 60 s total (here
+// 1.5 s of 3 s) is bounded by the total alone; a 2 MB one is watched at its
+// scaled bound (2 s), past the flat one (1.25 s), and answers within it.
+func TestPolicyStallLargeFullDecideIsNotCut(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{{"4 MB", 4_000_000}, {"2 MB", 2_000_000}} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newStallModalServer(t, 2)
+			backend := stallBackend(t, fake, scaledStallLimits, 3*time.Second)
+			persisted := stallPersisted(t, fake, backend)
+			fake.set(fake.containerOf(persisted), stallHold)
+			fake.mu.Lock()
+			fake.hold = 1500 * time.Millisecond
+			fake.mu.Unlock()
+
+			turn, events, response, err := stallTurn(t, backend, &persisted, sizedDecisionRequest(t, tc.size))
+			if err != nil || response == nil {
+				t.Fatalf("a slow large decide failed: %v (events %+v)", err, events)
+			}
+			if _, changed := turn.Session(); changed || len(events) != 0 {
+				t.Fatalf("a slow large decide moved the turn (events %+v)", events)
+			}
+			if response.HTTPTiming == nil || response.HTTPTiming.FirstByteMillis < 1500 {
+				t.Fatalf("timing %+v: the decide was not held", response.HTTPTiming)
+			}
+		})
+	}
+}
+
+// A stalled 2 MB full decide is still cut, at its scaled bound; a stalled
+// small one at the flat bound, and recovered on a fresh session (a 5 s
+// total here: the retry's 2 s floor is not scaled down with the rest).
+func TestPolicyStallScaledBoundStillCuts(t *testing.T) {
+	fake := newStallModalServer(t, 2)
+	backend := stallBackend(t, fake, scaledStallLimits, 5*time.Second)
+	persisted := stallPersisted(t, fake, backend)
+	fake.set(fake.containerOf(persisted), stallFirstByte)
+
+	_, events, _, err := stallTurn(t, backend, &persisted, sessionDecisionRequest(t))
+	if err != nil {
+		t.Fatalf("the small stalled decide was not recovered: %v", err)
+	}
+	if len(events) != 1 || events[0].Phase != PolicyStallPhaseFirstByte || events[0].Outcome != PolicyStallRecovered ||
+		events[0].ElapsedMillis < 1200 || events[0].ElapsedMillis > 1800 {
+		t.Fatalf("small body: stall events %+v, want one cut at the flat 1.25 s", events)
+	}
+
+	fake = newStallModalServer(t, 2)
+	backend = stallBackend(t, fake, scaledStallLimits, 3*time.Second)
+	persisted = stallPersisted(t, fake, backend)
+	fake.set(fake.containerOf(persisted), stallFirstByte)
+	_, events, _, err = stallTurn(t, backend, &persisted, sizedDecisionRequest(t, 2_000_000))
+	if PolicyStallOf(err) == nil {
+		t.Fatalf("the large stalled decide did not fail on its stall: %v", err)
+	}
+	// Cut at 1.25 s + 0.75 s x 1 MB = 2 s, too late for a retry in 3 s.
+	if len(events) != 1 || events[0].Phase != PolicyStallPhaseFirstByte || events[0].Outcome != PolicyStallFailedClosed ||
+		events[0].ElapsedMillis < 1950 || events[0].ElapsedMillis > 2700 {
+		t.Fatalf("large body: stall events %+v, want one cut at the scaled 2 s", events)
 	}
 }

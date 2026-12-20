@@ -283,6 +283,7 @@ func NewPolicySessionBackend(client *PolicyServiceClient, config PolicySessionCo
 		stall: policyStallLimits{
 			bodyWrite: config.StallBodyWriteTimeout, firstByte: config.StallFirstByteTimeout,
 			firstByteDelta: config.StallFirstByteDeltaTimeout,
+			firstBytePerMB: policyStallFirstBytePerMB,
 		},
 	}, nil
 }
