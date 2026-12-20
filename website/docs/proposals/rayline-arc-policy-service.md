@@ -609,9 +609,27 @@ session. It is exclusive with `replicas` and needs `modal_key_env` and
   holding the episode, so the turn starts a new session and is retried there
   once; it rebuilds. Only these verified signatures move a turn; any other
   502, 404 or 401 fails it closed.
-  A turn moves at most once. A timeout or transport failure leaves the session
-  as it is and fails the turn closed. The service's own refusals (a JSON
-  error code, such as a 404 `package_not_loaded`) keep their meaning.
+  A turn moves at most once. A timeout or transport failure other than a stall
+  (below) leaves the session as it is and fails the turn closed. The service's
+  own refusals (a JSON error code, such as a 404 `package_not_loaded`) keep
+  their meaning.
+- **Stall.** An ingress proxy can accept a decide's body at once and deliver
+  it to the container late or never. Each decide on a session is therefore
+  watched in two phases: the body write
+  (`sessions.stall_body_write_timeout_seconds`, 8 by default) and the first
+  response byte after the body is written
+  (`sessions.stall_first_byte_timeout_seconds`, 25 by default, for a full
+  decide; `sessions.stall_first_byte_delta_timeout_seconds`, 10 by default,
+  for a delta decide). 0 selects the default; each is at most
+  `total_timeout_seconds`. A stalled attempt is cut and fails closed. Its
+  session may still receive the body, so it is treated as suspect: the turn
+  makes no further call on it. If the turn has not moved yet and at least 2 s
+  of the first attempt's total timeout remain, the turn moves (its one move)
+  to a new session, on a connection of its own, and sends the decide there
+  once, within that remaining budget; any later decide of the turn stays on
+  that connection and budget. Each stalled attempt is logged once as
+  `rayline_arc_policy_decide_stalled` (phase, elapsed time, body size, bytes
+  sent, retry outcome; never the token or body content).
 - **Stale build.** A session that answers for another package than the
   request's (a container still on the previous build: a Modal deploy does not
   move live sessions) is ended (`/_modal/sessions/terminate`, with the proxy
