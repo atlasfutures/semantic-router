@@ -120,6 +120,28 @@ func (armed *raylineARCArmedComponents) policySessionBindingFor(
 	return armed.policySessions.Bind(persisted, sideCall)
 }
 
+// reportPolicyStalls logs one line per decide the turn's session binding cut
+// on a stall (policy service ingress stall): the phase, how long it ran, how
+// much of the body the transport had taken, whether the turn moved to a new
+// session and what came of it. No token and no body content.
+func reportPolicyStalls(binding *raylinearc.PolicySessionBinding, requestID, episodeIDHash string) {
+	binding.OnStall(func(stalled raylinearc.PolicyStallEvent) {
+		fields := map[string]interface{}{
+			"request_id": requestID, "episode_id_hash": episodeIDHash,
+			"phase": stalled.Phase, "elapsed_ms": stalled.ElapsedMillis,
+			"body_bytes": stalled.BodyBytes, "body_bytes_sent": stalled.SentBytes,
+			"retried": stalled.Retried, "outcome": stalled.Outcome,
+		}
+		if stalled.RetryClass != "" {
+			fields["retry_class"] = stalled.RetryClass
+		}
+		if stalled.MoveReason != "" {
+			fields["move_reason"] = stalled.MoveReason
+		}
+		logging.ComponentWarnEvent("extproc", "rayline_arc_policy_decide_stalled", fields)
+	})
+}
+
 // recordPolicySession puts the session this turn was decided on into its
 // trace, for the episode commit to persist (never logged), and logs a turn
 // that had to leave a session that was gone. A turn without sessions changes

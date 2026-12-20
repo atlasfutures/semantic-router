@@ -431,6 +431,9 @@ func createRaylineARCPolicySelector(
 		if sessions, sessionsErr = raylinearc.NewPolicySessionBackend(clientFor(policy.BaseURL), raylinearc.PolicySessionConfig{
 			IdleTimeout:  time.Duration(policy.Sessions.EffectiveIdleTimeoutSeconds()) * time.Second,
 			StartTimeout: time.Duration(policy.Sessions.EffectiveStartTimeoutSeconds()) * time.Second,
+			// Zero selects the client's defaults (policy_stall.go).
+			StallBodyWriteTimeout: time.Duration(policy.Sessions.StallBodyWriteTimeoutSeconds) * time.Second,
+			StallFirstByteTimeout: time.Duration(policy.Sessions.StallFirstByteTimeoutSeconds) * time.Second,
 		}); sessionsErr != nil {
 			return unavailable("policy_service_sessions")
 		}
@@ -988,6 +991,7 @@ func (selector *raylineARCSelector) selectViaPolicyService(
 	}
 	if sessionBinding != nil {
 		decider = sessionBinding
+		reportPolicyStalls(sessionBinding, arcContext.RequestID, arcContext.EpisodeIDHash)
 	}
 	if ephemeral {
 		tracked := &privateDecideTracker{policyDecider: decider}

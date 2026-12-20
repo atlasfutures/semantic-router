@@ -27,6 +27,16 @@ type RaylineARCPolicySessionsConfig struct {
 	// queues a start for capacity for minutes, so a turn whose start lapses
 	// fails closed instead of waiting.
 	StartTimeoutSeconds int `yaml:"start_timeout_seconds,omitempty"`
+	// StallBodyWriteTimeoutSeconds bounds, per decide attempt, the write of
+	// its request body once it has a connection; zero selects 8. A decide
+	// past it is cut and moved, once, to a new session (the stalled one may
+	// still receive the body, so it is never asked again).
+	StallBodyWriteTimeoutSeconds int `yaml:"stall_body_write_timeout_seconds,omitempty"`
+	// StallFirstByteTimeoutSeconds bounds, per decide attempt, the wait for
+	// the first response byte once the body is written, which includes the
+	// decide's own work; zero selects 30. Past it the decide is cut and
+	// moved as for a body-write stall.
+	StallFirstByteTimeoutSeconds int `yaml:"stall_first_byte_timeout_seconds,omitempty"`
 }
 
 // EffectiveIdleTimeoutSeconds is the session idle timeout in force.
@@ -53,7 +63,8 @@ func (cfg RaylineARCPolicySessionsConfig) EffectiveStartTimeoutSeconds() int {
 func validateRaylineARCPolicySessions(cfg *RaylineARCPolicyServiceConfig) error {
 	sessions := cfg.Sessions
 	if !sessions.Enabled {
-		if sessions.IdleTimeoutSeconds != 0 || sessions.StartTimeoutSeconds != 0 {
+		if sessions.IdleTimeoutSeconds != 0 || sessions.StartTimeoutSeconds != 0 ||
+			sessions.StallBodyWriteTimeoutSeconds != 0 || sessions.StallFirstByteTimeoutSeconds != 0 {
 			return fmt.Errorf("sessions settings require sessions.enabled")
 		}
 		return nil
@@ -69,6 +80,12 @@ func validateRaylineARCPolicySessions(cfg *RaylineARCPolicyServiceConfig) error 
 	}
 	if sessions.StartTimeoutSeconds < 0 || sessions.StartTimeoutSeconds > maxRaylineARCPolicySessionStartSeconds {
 		return fmt.Errorf("sessions.start_timeout_seconds must be between 1 and %d", maxRaylineARCPolicySessionStartSeconds)
+	}
+	if sessions.StallBodyWriteTimeoutSeconds < 0 || sessions.StallBodyWriteTimeoutSeconds > cfg.TotalTimeoutSeconds {
+		return fmt.Errorf("sessions.stall_body_write_timeout_seconds must be between 0 and total_timeout_seconds")
+	}
+	if sessions.StallFirstByteTimeoutSeconds < 0 || sessions.StallFirstByteTimeoutSeconds > cfg.TotalTimeoutSeconds {
+		return fmt.Errorf("sessions.stall_first_byte_timeout_seconds must be between 0 and total_timeout_seconds")
 	}
 	return nil
 }

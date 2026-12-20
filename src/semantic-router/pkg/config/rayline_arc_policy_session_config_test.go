@@ -13,6 +13,11 @@ func TestRaylineARCPolicySessionsValidation(t *testing.T) {
 			BaseURL: "https://policy.example.modal.direct", ModalKeyEnv: "KEY", ModalSecretEnv: "SECRET", Sessions: sessions,
 		}
 	}
+	timed := func(sessions RaylineARCPolicySessionsConfig) RaylineARCPolicyServiceConfig {
+		cfg := keyed(sessions)
+		cfg.TotalTimeoutSeconds = 60
+		return cfg
+	}
 	for _, tc := range []struct {
 		name string
 		cfg  RaylineARCPolicyServiceConfig
@@ -30,6 +35,11 @@ func TestRaylineARCPolicySessionsValidation(t *testing.T) {
 		}, "base_url and no replicas"},
 		{"start timeout too long", keyed(RaylineARCPolicySessionsConfig{Enabled: true, StartTimeoutSeconds: 300}), "start_timeout_seconds"},
 		{"negative idle", keyed(RaylineARCPolicySessionsConfig{Enabled: true, IdleTimeoutSeconds: -1}), "idle_timeout_seconds"},
+		{"stall timeouts", timed(RaylineARCPolicySessionsConfig{Enabled: true, StallBodyWriteTimeoutSeconds: 8, StallFirstByteTimeoutSeconds: 30}), ""},
+		{"stall timeout without enabled", timed(RaylineARCPolicySessionsConfig{StallBodyWriteTimeoutSeconds: 8}), "require sessions.enabled"},
+		{"body write stall past the total", timed(RaylineARCPolicySessionsConfig{Enabled: true, StallBodyWriteTimeoutSeconds: 61}), "stall_body_write_timeout_seconds"},
+		{"negative first-byte stall", timed(RaylineARCPolicySessionsConfig{Enabled: true, StallFirstByteTimeoutSeconds: -1}), "stall_first_byte_timeout_seconds"},
+		{"first-byte stall past the total", timed(RaylineARCPolicySessionsConfig{Enabled: true, StallFirstByteTimeoutSeconds: 61}), "stall_first_byte_timeout_seconds"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := tc.cfg

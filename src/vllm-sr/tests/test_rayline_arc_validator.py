@@ -934,6 +934,17 @@ def test_rayline_arc_policy_service_sessions_mirror_the_go_loader():
         {**keyed, "sessions": {"enabled": True, "start_timeout_seconds": 5}}
     )
     assert sessioned.sessions.enabled
+    stalled = RaylineARCPolicyServiceConfig.model_validate(
+        {
+            **keyed,
+            "sessions": {
+                "enabled": True,
+                "stall_body_write_timeout_seconds": 8,
+                "stall_first_byte_timeout_seconds": 30,
+            },
+        }
+    )
+    assert stalled.sessions.stall_first_byte_timeout_seconds == 30
     # The reference shape: an empty sessions block is today's cell.
     plain = RaylineARCPolicyServiceConfig.model_validate({**raw, "sessions": {}})
     assert not plain.sessions.enabled
@@ -948,6 +959,8 @@ def test_rayline_arc_policy_service_sessions_mirror_the_go_loader():
         {"sessions": {"start_timeout_seconds": 5}},  # settings without enabled
         {"sessions": {"enabled": True, "start_timeout_seconds": 300}},
         {"sessions": {"enabled": True, "unknown": 1}},
+        {"sessions": {"stall_body_write_timeout_seconds": 8}},  # without enabled
+        {"sessions": {"enabled": True, "stall_first_byte_timeout_seconds": -1}},
         {
             "sessions": {"enabled": True},
             "base_url": None,
