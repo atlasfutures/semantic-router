@@ -343,3 +343,78 @@ func TestHostRetryBudgetDoesNotShortenAnEndpointReSend(t *testing.T) {
 	ctx.HostRetry = &hostRetryPlan{splice: &hostRetrySplice{}, endpoint: &endpointResendPlan{}}
 	assert.Equal(t, 30*time.Second, router.streamSilenceLimit(ctx))
 }
+
+// outputlessUsageChunk states a Chat stream's usage with no choice: after it
+// the stream ends well-formed having produced no output item, which the codec
+// refuses as stream_output_missing.
+const outputlessUsageChunk = `data: {"id":"gen-stalled","object":"chat.completion.chunk","created":1,` +
+	`"model":"anthropic/claude-haiku-5.5","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":0,"total_tokens":5}}` + "\n\n"
+
+// A stream that completes with no output before any content reached the
+// client is re-sent on the next endpoint, whether the body ends with its terminal frame or after it.
+func TestOutputMissingBeforeContentIsResentOnTheNextEndpoint(t *testing.T) {
+	for name, chunks := range map[string][]struct {
+		body string
+		end  bool
+	}{
+		"done_mid_body": {{hostRetryPreContentChunk, false}, {outputlessUsageChunk + "data: [DONE]\n\n", false}, {"", true}},
+		"done_at_end":   {{hostRetryPreContentChunk, false}, {outputlessUsageChunk + "data: [DONE]\n\n", true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureLogs(t)
+			order := raylinearc.PickEndpoint(endpointPickKey, endpointPickTags)
+			upstream := newHostUpstream(t, map[string]string{order[1]: "content"})
+			router := endpointStreamRouter(upstream.server.URL, true)
+			stream := NewMockStream(nil)
+
+			ctx, transaction := routeStreamedEndpointTurn(t, router, endpointPickTags, nil)
+			for _, chunk := range chunks {
+				require.NoError(t, router.handleProcessRequest(stream, fullDuplexResponseBodyRequest(chunk.body, chunk.end), ctx))
+				if ctx.HostRetry.started() {
+					break
+				}
+			}
+			require.True(t, ctx.HostRetry.started(), "the empty stream was not re-sent")
+			drainSpliced(t, router, ctx, stream)
+
+			sent, ended := clientBytes(stream)
+			assert.True(t, ended)
+			assert.Contains(t, sent, "served on "+order[1])
+			assert.NotContains(t, sent, "gen-stalled", "the empty call's frames reached the client")
+			assert.Empty(t, ctx.ResponseFailureClass)
+			assert.Equal(t, 0, transaction.aborts)
+			assert.Equal(t, order[:2], ctx.RaylineARCEndpointsTried)
+
+			lines := usageLines(logs)
+			require.Len(t, lines, 2, "want one usage line per call: %v", lines)
+			assertFields(t, "empty pick", lines[0], map[string]interface{}{
+				"endpoint_resend": endpointResendAttempt, "provider_endpoint": order[0],
+				"failure_class": turnFailureUpstreamError, "failure_detail": streamOutputMissingCode,
+				"content_sent_before_failure": false,
+			})
+			assertFields(t, "served re-send", lines[1], map[string]interface{}{
+				"endpoint_resend": endpointResendServed, "provider_endpoint": order[1],
+			})
+		})
+	}
+}
+
+// Once content reached the client, a missing-output refusal is the client's
+// and nothing is re-sent.
+func TestOutputMissingAfterContentIsNotResent(t *testing.T) {
+	order := raylinearc.PickEndpoint(endpointPickKey, endpointPickTags)
+	upstream := newHostUpstream(t, map[string]string{order[1]: "content"})
+	router := endpointStreamRouter(upstream.server.URL, true)
+	stream := NewMockStream(nil)
+
+	ctx, _ := routeStreamedEndpointTurn(t, router, endpointPickTags, nil)
+	sendUpstreamChunks(t, router, ctx, stream, endlessUpstreamChunk(1))
+	sent, _ := clientBytes(stream)
+	require.Contains(t, sent, "still thinking", "content was held")
+	ctx.SemanticStreamErr = llmprotocol.NewError(llmprotocol.ErrorUpstreamUnavailable, streamOutputMissingCode, "no output", nil)
+
+	assert.False(t, router.retryAfterStreamFailure(ctx))
+	assert.False(t, ctx.HostRetry.started())
+	assert.Empty(t, upstream.calls())
+	assert.Equal(t, order[:1], ctx.RaylineARCEndpointsTried)
+}
