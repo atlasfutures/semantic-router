@@ -160,6 +160,14 @@ func (r *OpenAIRouter) handleSemanticStreamingResponseBody(
 		if !cut && r.reserveRefusedTurn(ctx) {
 			return droppedHostChunk(ctx)
 		}
+		// The codec checks a deferred completion only when the stream is
+		// finalized, so a stream that completed with no output shows it
+		// here, still before anything was sent: it is re-sent like an
+		// in-band failure.
+		if !cut && held && !awaitingRefusalReserve(ctx) && streamOutputMissing(ctx.SemanticStreamErr) &&
+			r.retryAfterStreamFailure(ctx) {
+			return droppedHostChunk(ctx)
+		}
 		r.finalizeSemanticStreamingResponse(ctx, buffers.streamErr)
 		if cut {
 			releaseCutTurn(ctx)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"slices"
@@ -627,14 +628,24 @@ func partialStreamUsage(usage llmprotocol.Usage) responseUsageMetrics {
 // retryAfterStreamFailure moves a turn whose call failed in-band (an SSE
 // error event) before any content to the arm's next host. The failure event
 // counts as content for the silence limits; here it is no content the client
-// needs, since a host is left to serve the turn.
+// needs, since a host is left to serve the turn. A stream that completed
+// well-formed with no output (the codec's stream_output_missing) is such a
+// failure too.
 func (r *OpenAIRouter) retryAfterStreamFailure(ctx *RequestContext) bool {
 	state := ctx.SemanticStreamState
-	if state == nil || state.upstreamFailed == nil && state.failed == nil || state.carriesContent() {
+	if state == nil || state.carriesContent() {
+		return false
+	}
+	// A finalized stream also states the refusal as its failure event, so the
+	// codec's error is read first.
+	outputMissing := streamOutputMissing(ctx.SemanticStreamErr)
+	if !outputMissing && state.upstreamFailed == nil && state.failed == nil {
 		return false
 	}
 	class, detail := turnFailureUpstreamError, "stream_error"
-	if plan := ctx.HostRetry; plan != nil && plan.endpoint != nil {
+	if outputMissing {
+		detail = streamOutputMissingCode
+	} else if plan := ctx.HostRetry; plan != nil && plan.endpoint != nil {
 		var retries bool
 		if class, detail, retries = endpointStreamFailure(state); !retries {
 			return false
@@ -647,6 +658,17 @@ func (r *OpenAIRouter) retryAfterStreamFailure(ctx *RequestContext) bool {
 	}
 	ctx.StreamContentSeen, ctx.StreamFirstContentAt = seen, first
 	return false
+}
+
+// streamOutputMissingCode is the codec's refusal of an upstream stream that
+// completed with no output item.
+const streamOutputMissingCode = "stream_output_missing"
+
+// streamOutputMissing reports that the codec refused the call's stream for
+// completing without output.
+func streamOutputMissing(err error) bool {
+	var protocolError *llmprotocol.ProtocolError
+	return errors.As(err, &protocolError) && protocolError.Code == streamOutputMissingCode
 }
 
 // carriesContent reports that the stream delivered model output: text,
